@@ -399,10 +399,10 @@ index b552527..d266827 100644
  
 diff --git a/apps/api/src/services/resource-limits.ts b/apps/api/src/services/resource-limits.ts
 new file mode 100644
-index 0000000..e5538b7
+index 0000000..7020636
 --- /dev/null
 +++ b/apps/api/src/services/resource-limits.ts
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,269 @@
 +import type { ServiceCtx } from "./types";
 +
 +// Free-plan limits, grounded in Cloudflare's own pricing/limits pages as of
@@ -427,7 +427,11 @@ index 0000000..e5538b7
 +export interface D1Usage {
 +	tables: Array<{ name: string; rows: number }>;
 +	totalRows: number;
-+	/** Database file size in bytes, when D1 exposes it (PRAGMA page_count). */
++	/** Database file size in bytes. Always null in practice: D1's supported
++	 * PRAGMA list is schema-only (table_list, table_info, foreign_keys, …) —
++	 * page_count/page_size are not exposed — so the attempt below is kept
++	 * only in case D1 ever opens it up. Callers must treat null as unknown,
++	 * never as zero. */
 +	sizeBytes: number | null;
 +}
 +
@@ -503,7 +507,10 @@ index 0000000..e5538b7
 +		for (const c of counted) rows.push({ name: c.name, rows: Number(c.rows) });
 +	}
 +	// D1 may not expose storage pragmas; a missing size is reported as unknown,
-+	// not as zero.
++	// not as zero. (It never exposes them today: the supported PRAGMA list at
++	// developers.cloudflare.com/d1/sql-api/sql-statements/ is schema-only —
++	// table_list, table_info, foreign_keys, quick_check, optimize — with
++	// page_count/page_size disabled. The attempt is kept in case that changes.)
 +	let sizeBytes: number | null = null;
 +	try {
 +		const pageCount = await ctx.db.prepare("PRAGMA page_count").first<{ page_count: number }>();
@@ -577,7 +584,14 @@ index 0000000..e5538b7
 +				name: "D1 — projektor",
 +				binding: "DB",
 +				usage: d1,
-+				usageNote: null,
++				// The row counts above are measured live, but the database size
++				// is not: D1 does not expose storage pragmas from inside the
++				// Worker. Say so on the card instead of letting the limit
++				// figures read as if a size had been measured.
++				usageNote:
++					d1.sizeBytes === null
++						? "Database size is not visible from inside the Worker — D1 only exposes schema PRAGMAs, not storage size. The row counts above are measured live."
++						: null,
 +				limits: [
 +					{ label: "Rows read", value: "5,000,000 / day" },
 +					{ label: "Rows written", value: "100,000 / day" },
@@ -873,10 +887,10 @@ index f46d4db..9c83793 100644
  			(await (
 diff --git a/apps/api/src/test/resource-limits.test.ts b/apps/api/src/test/resource-limits.test.ts
 new file mode 100644
-index 0000000..5c1712d
+index 0000000..a847783
 --- /dev/null
 +++ b/apps/api/src/test/resource-limits.test.ts
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,120 @@
 +import { SELF } from "cloudflare:test";
 +import { beforeEach, describe, expect, it } from "vitest";
 +import { authHeaders, seedIssue, seedProjectFixture, seedWorkspaceRoles } from "./helpers";
@@ -946,6 +960,16 @@ index 0000000..5c1712d
 +		expect(d1Usage.tables.find((t) => t.name === "projects")?.rows).toBe(1);
 +		expect(d1?.limits.find((l) => l.label === "Rows read")?.value).toBe("5,000,000 / day");
 +		expect(d1?.limits.find((l) => l.label === "Database size")?.value).toBe("500 MB");
++
++		// D1 size: the Worker cannot measure it (PRAGMA page_count is not in
++		// D1's supported list), so the card must carry the honest note
++		// instead of a measured-looking figure — whichever the environment
++		// reports, the two fields must agree.
++		if (d1Usage.sizeBytes === null) {
++			expect(d1?.usageNote).toMatch(/not visible from inside the Worker/);
++		} else {
++			expect(d1?.usageNote).toBeNull();
++		}
 +
 +		// KV + R2: measured live (empty in a fresh test worker, but present).
 +		const kv = byId.get("kv");
@@ -1176,10 +1200,18 @@ index edffb3f..f56e470 100644
 -{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, archived state, or epic-closing behaviour (owner/admin only)","params":["name","key","description","agentWipLimit","archived","epicAutoClose","id"]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
 +{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","sprintId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","sprintId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit","color"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin o…","params":["name","key","description","agentWipLimit","color","archived","epicAutoClose","id"]}]},"resource-limits":{"keywords":["cloudflare","limits","usage","quota","free plan","d1","kv","r2"],"ops":[{"id":"get_resource_limits","tier":"read","summary":"Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1,…","params":[]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
 diff --git a/apps/web/src/islands/IssueDetail.test.tsx b/apps/web/src/islands/IssueDetail.test.tsx
-index d5fc0ee..601d7ee 100644
+index d5fc0ee..a81082e 100644
 --- a/apps/web/src/islands/IssueDetail.test.tsx
 +++ b/apps/web/src/islands/IssueDetail.test.tsx
-@@ -836,3 +836,149 @@ describe("epic children", () => {
+@@ -1,6 +1,6 @@
+ import { readFileSync } from "node:fs";
+ import { join } from "node:path";
+-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/preact";
++import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import IssueDetail from "./IssueDetail";
+ 
+@@ -836,3 +836,195 @@ describe("epic children", () => {
  		expect((await screen.findAllByText("Paged child 2")).length).toBeGreaterThan(0);
  	});
  });
@@ -1222,7 +1254,6 @@ index d5fc0ee..601d7ee 100644
 +
 +	it("DELETEs the issue and navigates back to the project's issues after confirm", async () => {
 +		const fetchMock = setupDetailFetch(PLAIN_ISSUE_DATA);
-+		const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
 +		const originalLocation = window.location;
 +		Object.defineProperty(window, "location", {
 +			value: { ...originalLocation, href: "" },
@@ -1232,7 +1263,17 @@ index d5fc0ee..601d7ee 100644
 +			render(<IssueDetail issueId="plain-1" />);
 +			await screen.findByText("Plain Task");
 +
++			// The confirm is an in-app dialog, not window.confirm: it must be
++			// visible in the DOM before any DELETE fires.
 +			fireEvent.click(screen.getByRole("button", { name: "Delete" }));
++			const dialog = await screen.findByRole("dialog", { name: "Delete issue?" });
++			expect(
++				(fetchMock.mock.calls as [string, RequestInit][]).some(
++					([, opts]) => opts?.method === "DELETE"
++				)
++			).toBe(false);
++
++			fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 +
 +			await waitFor(() => {
 +				const deleteCall = (fetchMock.mock.calls as [string, RequestInit][]).find(
@@ -1243,31 +1284,68 @@ index d5fc0ee..601d7ee 100644
 +			});
 +			// The redirect happens after the DELETE resolves, so it needs its own wait.
 +			await waitFor(() => expect(window.location.href).toBe("/issues?project=PROJ"));
-+			expect(confirmSpy).toHaveBeenCalled();
 +		} finally {
-+			confirmSpy.mockRestore();
 +			Object.defineProperty(window, "location", { value: originalLocation, writable: true });
 +		}
 +	});
 +
-+	it("does not DELETE the issue when the confirm is dismissed", async () => {
++	it("does not DELETE the issue when the confirm dialog is cancelled", async () => {
 +		const fetchMock = setupDetailFetch(PLAIN_ISSUE_DATA);
-+		const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
++		render(<IssueDetail issueId="plain-1" />);
++		await screen.findByText("Plain Task");
++
++		fireEvent.click(screen.getByRole("button", { name: "Delete" }));
++		const dialog = await screen.findByRole("dialog", { name: "Delete issue?" });
++		fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
++
++		await waitFor(() => expect(screen.queryByRole("dialog", { name: "Delete issue?" })).toBeNull());
++		expect(
++			(fetchMock.mock.calls as [string, RequestInit][]).some(
++				([, opts]) => opts?.method === "DELETE"
++			)
++		).toBe(false);
++		expect(screen.getByText("Plain Task")).toBeTruthy();
++	});
++
++	it("treats a 404 from the DELETE as already gone and still navigates back", async () => {
++		const fetchMock = vi.fn().mockImplementation((url: string, opts?: RequestInit) => {
++			const u = String(url);
++			const respond = (body: unknown, ok = true, status = 200) =>
++				Promise.resolve({
++					ok,
++					status,
++					json: () => Promise.resolve(body),
++					headers: { get: () => null },
++				});
++			if (u.includes("/api/sprints")) return respond({ items: [] });
++			if (u.includes("/comments") || u.includes("/links")) return respond([]);
++			if (u.includes("task-statuses") || u.includes("task-types")) return respond([]);
++			if (u.includes("?parentId=")) return respond({ items: [] });
++			if (opts?.method === "DELETE")
++				return respond({ error: { formErrors: ["Issue not found"], fieldErrors: {} } }, false, 404);
++			if (opts?.method === "PATCH") return respond({});
++			return respond(PLAIN_ISSUE_DATA);
++		});
++		vi.stubGlobal("fetch", fetchMock);
++		const originalLocation = window.location;
++		Object.defineProperty(window, "location", {
++			value: { ...originalLocation, href: "" },
++			writable: true,
++		});
 +		try {
 +			render(<IssueDetail issueId="plain-1" />);
 +			await screen.findByText("Plain Task");
 +
 +			fireEvent.click(screen.getByRole("button", { name: "Delete" }));
++			const dialog = await screen.findByRole("dialog", { name: "Delete issue?" });
++			fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
 +
-+			await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
-+			expect(
-+				(fetchMock.mock.calls as [string, RequestInit][]).some(
-+					([, opts]) => opts?.method === "DELETE"
-+				)
-+			).toBe(false);
-+			expect(screen.getByText("Plain Task")).toBeTruthy();
++			// The first attempt deleted it but its response was lost (or it was
++			// deleted elsewhere); the button must not report a failure for that.
++			await waitFor(() => expect(window.location.href).toBe("/issues?project=PROJ"));
++			expect(screen.queryByRole("alert")).toBeNull();
 +		} finally {
-+			confirmSpy.mockRestore();
++			Object.defineProperty(window, "location", { value: originalLocation, writable: true });
 +		}
 +	});
 +
@@ -1523,9 +1601,18 @@ index 9944387..882681e 100644
  			fetchIssue={fetchIssue}
  		/>
 diff --git a/apps/web/src/islands/IssueDetailParts.tsx b/apps/web/src/islands/IssueDetailParts.tsx
-index d48f6ce..9546d06 100644
+index d48f6ce..d74aed3 100644
 --- a/apps/web/src/islands/IssueDetailParts.tsx
 +++ b/apps/web/src/islands/IssueDetailParts.tsx
+@@ -1,7 +1,7 @@
+ import { useEffect, useRef, useState } from "preact/hooks";
+ import { formatIssueRef, isValidIssueRef, normalizeIssueRef } from "../lib/issue-ref";
+ import { parseStoryPoints } from "../lib/story-points";
+-import { apiFetch } from "../utils/api-client";
++import { ApiError, apiFetch } from "../utils/api-client";
+ import { clearDraft, draftKey, loadDraft, saveDraft } from "../utils/drafts";
+ import { issueUrl } from "../utils/issue-url";
+ import { PRIORITY_OPTIONS } from "../utils/issue-utils";
 @@ -14,6 +14,7 @@ import type {
  	IssueData,
  	IssueLink,
@@ -1534,15 +1621,29 @@ index d48f6ce..9546d06 100644
  	TaskStatus,
  	TaskType,
  } from "./issue-detail-helpers";
-@@ -216,6 +217,67 @@ export function ShareButton({
+@@ -27,6 +28,7 @@ import {
+ } from "./issue-detail-helpers";
+ import MarkdownEditor from "./LazyMarkdownEditor";
+ import { Button } from "./ui/Button";
++import { Dialog } from "./ui/Dialog";
+ import Select from "./ui/Select";
+ 
+ const MERMAID_PROSE_STYLES = `
+@@ -216,6 +218,97 @@ export function ShareButton({
  	);
  }
  
 +/**
-+ * Deletes the issue after a confirm, then returns to the list it came from
++ * Deletes the issue after an in-app confirm, then returns to the list it came from
 + * (the referrer list, else this project's issues). The service owns the
 + * cleanup (FTS mirror, labels, comments, links, attachments); the button is
 + * the only part the UI was missing.
++ *
++ * The confirm is an in-app Dialog, not window.confirm: the native dialog blocks
++ * the main thread — browser verification of v11 saw the tab hang for ~2 minutes
++ * with it open — and it is invisible to browser automation, so verification
++ * could not see any confirm step at all. The Dialog lives in the DOM, never
++ * blocks, and Cancel / Escape / backdrop click all leave the issue untouched.
 + */
 +export function DeleteIssueButton({
 +	issueId,
@@ -1556,10 +1657,16 @@ index d48f6ce..9546d06 100644
 +	projectKey: string | null;
 +}) {
 +	const [deleting, setDeleting] = useState(false);
++	const [confirming, setConfirming] = useState(false);
 +	const [deleteError, setDeleteError] = useState<string | null>(null);
 +
++	function goBack() {
++		window.location.href =
++			backHref ?? `/issues${projectKey ? `?project=${encodeURIComponent(projectKey)}` : ""}`;
++	}
++
 +	async function doDeleteIssue() {
-+		if (!window.confirm("Delete this issue? This cannot be undone.")) return;
++		setConfirming(false);
 +		setDeleting(true);
 +		setDeleteError(null);
 +		try {
@@ -1567,9 +1674,15 @@ index d48f6ce..9546d06 100644
 +				workspaceSlug,
 +				method: "DELETE",
 +			});
-+			window.location.href =
-+				backHref ?? `/issues${projectKey ? `?project=${encodeURIComponent(projectKey)}` : ""}`;
++			goBack();
 +		} catch (e) {
++			// A 404 here means the issue is already gone — e.g. the first
++			// attempt deleted it but its response was lost, and the retry
++			// raced it. That is the desired end state, not a failure.
++			if (e instanceof ApiError && e.status === 404) {
++				goBack();
++				return;
++			}
 +			setDeleteError(`Delete failed: ${String(e)}`);
 +		} finally {
 +			setDeleting(false);
@@ -1579,7 +1692,7 @@ index d48f6ce..9546d06 100644
 +	return (
 +		<div class="relative">
 +			<Button
-+				onClick={doDeleteIssue}
++				onClick={() => setConfirming(true)}
 +				disabled={deleting}
 +				variant="danger"
 +				size="sm"
@@ -1587,6 +1700,18 @@ index d48f6ce..9546d06 100644
 +			>
 +				{deleting ? "…" : "Delete"}
 +			</Button>
++			<Dialog open={confirming} onClose={() => setConfirming(false)} ariaLabel="Delete issue?">
++				<h2 class="mb-2 text-lg font-bold text-text-base">Delete this issue?</h2>
++				<p class="m-0 mb-5 text-sm text-text-muted">This cannot be undone.</p>
++				<div class="flex gap-2">
++					<Button type="button" variant="outline" onClick={() => setConfirming(false)}>
++						Cancel
++					</Button>
++					<Button type="button" variant="danger" onClick={doDeleteIssue} disabled={deleting}>
++						{deleting ? "Deleting…" : "Delete"}
++					</Button>
++				</div>
++			</Dialog>
 +			{deleteError && (
 +				<p
 +					role="alert"
@@ -1602,7 +1727,7 @@ index d48f6ce..9546d06 100644
  export function ParentBadge({ parentEpic }: { parentEpic: IssueData | null }) {
  	if (!parentEpic) return null;
  	const isEpic = parentEpic.type_key === "epic";
-@@ -2021,14 +2083,17 @@ export function SidebarPanel({
+@@ -2021,14 +2114,17 @@ export function SidebarPanel({
  	statuses,
  	taskTypes,
  	members,
@@ -1620,7 +1745,7 @@ index d48f6ce..9546d06 100644
  	changeType,
  	fetchIssue,
  }: {
-@@ -2038,14 +2103,17 @@ export function SidebarPanel({
+@@ -2038,14 +2134,17 @@ export function SidebarPanel({
  	statuses: TaskStatus[];
  	taskTypes: TaskType[];
  	members: Member[];
@@ -1638,7 +1763,7 @@ index d48f6ce..9546d06 100644
  	changeType: (typeId: string) => void;
  	fetchIssue: () => Promise<void>;
  }) {
-@@ -2110,6 +2178,24 @@ export function SidebarPanel({
+@@ -2110,6 +2209,24 @@ export function SidebarPanel({
  					)}
  				</SidebarField>
  
@@ -1721,7 +1846,7 @@ index ec81cfa..c233015 100644
  		created_at: now,
  		customFields: [],
 diff --git a/apps/web/src/islands/ProjectLanding.test.tsx b/apps/web/src/islands/ProjectLanding.test.tsx
-index e736ec2..b95cc44 100644
+index e736ec2..4e9e6f8 100644
 --- a/apps/web/src/islands/ProjectLanding.test.tsx
 +++ b/apps/web/src/islands/ProjectLanding.test.tsx
 @@ -15,6 +15,7 @@ const PROJECT = {
@@ -1732,7 +1857,7 @@ index e736ec2..b95cc44 100644
  	archivedAt: null,
  	workspaceId: "w1",
  	createdAt: 0,
-@@ -242,4 +243,88 @@ describe("ProjectLanding — public read-only demo viewer (PROJ-580)", () => {
+@@ -242,4 +243,109 @@ describe("ProjectLanding — public read-only demo viewer (PROJ-580)", () => {
  		expect(await screen.findByRole("button", { name: "Archive" })).toBeTruthy();
  		expect(screen.getByLabelText("Edit project description")).toBeTruthy();
  	});
@@ -1747,6 +1872,27 @@ index e736ec2..b95cc44 100644
 +		// Settings button — so there is no way to reach it.
 +		expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
 +		expect(screen.queryByLabelText("Project colour")).toBeNull();
++	});
++
++	it("shows None selected and no swatch selected when the project has no colour", async () => {
++		history.replaceState(null, "", "?id=p1");
++		mockFetchProject([], [], undefined, PROJECT, [PROJECT], "real-user@example.com");
++		render(<ProjectLanding />);
++		await screen.findByRole("heading", { name: "Projektor" });
++
++		fireEvent.click(screen.getByRole("button", { name: "Settings" }));
++		await screen.findByLabelText("Project colour");
++
++		// Null colour = None is the selected option; no swatch may read as
++		// selected (a merely focused swatch was misread as selected in
++		// verification, so selection is a checkmark + pressed state now).
++		expect(screen.getByRole("button", { name: "None" }).getAttribute("aria-pressed")).toBe("true");
++		for (const name of ["Red", "Orange", "Amber", "Green", "Teal", "Blue", "Purple", "Pink"]) {
++			expect(
++				screen.getByRole("button", { name: `Set colour ${name}` }).getAttribute("aria-pressed")
++			).toBe("false");
++		}
++		expect(screen.queryByText("✓")).toBeNull();
 +	});
 +
 +	it("sets the project colour from the picker in the settings modal and tints the key badge", async () => {
@@ -1822,7 +1968,7 @@ index e736ec2..b95cc44 100644
 +	});
  });
 diff --git a/apps/web/src/islands/ProjectLanding.tsx b/apps/web/src/islands/ProjectLanding.tsx
-index 74d03b6..873c7f8 100644
+index 74d03b6..a82f336 100644
 --- a/apps/web/src/islands/ProjectLanding.tsx
 +++ b/apps/web/src/islands/ProjectLanding.tsx
 @@ -5,13 +5,16 @@ import {
@@ -1851,7 +1997,7 @@ index 74d03b6..873c7f8 100644
  	archivedAt: number | null;
  	workspaceId: string;
  	createdAt: number;
-@@ -162,6 +167,147 @@ function useDescriptionEditing(
+@@ -162,6 +167,168 @@ function useDescriptionEditing(
  	};
  }
  
@@ -1904,28 +2050,49 @@ index 74d03b6..873c7f8 100644
 +				Colour
 +			</div>
 +			<div class="flex items-center gap-2 flex-wrap">
-+				{PROJECT_COLORS.map((c) => (
-+					<button
-+						key={c.value}
-+						type="button"
-+						title={c.name}
-+						aria-label={`Set colour ${c.name}`}
-+						aria-pressed={color === c.value}
-+						disabled={saving}
-+						onClick={() => onPick(c.value)}
-+						class="w-6 h-6 rounded-full border-2 cursor-pointer disabled:opacity-50"
-+						style={{
-+							backgroundColor: c.value,
-+							borderColor: color === c.value ? "var(--text-base)" : "transparent",
-+						}}
-+					/>
-+				))}
++				{PROJECT_COLORS.map((c) => {
++					const selected = color === c.value;
++					return (
++						<button
++							key={c.value}
++							type="button"
++							title={c.name}
++							aria-label={`Set colour ${c.name}`}
++							aria-pressed={selected}
++							disabled={saving}
++							onClick={() => onPick(c.value)}
++							class="w-6 h-6 rounded-full border-2 cursor-pointer disabled:opacity-50 inline-flex items-center justify-center text-[11px] font-bold leading-none"
++							style={{
++								backgroundColor: c.value,
++								borderColor: selected ? "var(--text-base)" : "transparent",
++								// The check is the selected marker: a ring alone
++								// reads the same as a keyboard focus ring, so a
++								// merely focused swatch looked "selected" in
++								// verification. White + shadow stays legible on
++								// every preset, including light Amber.
++								color: "#fff",
++								textShadow: "0 1px 2px rgba(0,0,0,0.55)",
++							}}
++						>
++							{selected ? "✓" : ""}
++						</button>
++					);
++				})}
 +				<button
 +					type="button"
 +					disabled={saving}
 +					aria-pressed={color == null}
 +					onClick={() => onPick(null)}
-+					class="text-xs px-2 py-1 rounded border border-border bg-surface text-text-muted cursor-pointer disabled:opacity-50"
++					class={`text-xs px-2 py-1 rounded border cursor-pointer disabled:opacity-50 ${
++						color == null
++							? // "None" had no visible selected state at all — a
++								// null colour read as "nothing selected". The
++								// border is an inline style, not a Tailwind
++								// arbitrary value (PROJ-756 forbids those).
++								"bg-surface text-text-base font-semibold"
++							: "border-border bg-surface text-text-muted"
++					}`}
++					style={color == null ? { borderColor: "var(--text-base)" } : undefined}
 +				>
 +					None
 +				</button>
@@ -1999,7 +2166,7 @@ index 74d03b6..873c7f8 100644
  function DescriptionEditor({
  	project,
  	editingDesc,
-@@ -407,6 +553,26 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -407,6 +574,26 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  		setProject((prev) => (prev ? { ...prev, description } : prev))
  	);
  
@@ -2026,7 +2193,7 @@ index 74d03b6..873c7f8 100644
  	const [archiving, setArchiving] = useState(false);
  	const toggleArchived = useCallback(async () => {
  		if (!project || archiving) return;
-@@ -477,18 +643,30 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -477,18 +664,30 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  
  				<div class="flex items-center gap-3 mb-2">
  					<h1 class="m-0 text-2xl font-bold text-text-base">{project.name}</h1>
@@ -2067,7 +2234,7 @@ index 74d03b6..873c7f8 100644
  					)}
  				</div>
  
-@@ -512,6 +690,16 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -512,6 +711,16 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  			<ProjectFlowCharts workspaceSlug={workspaceSlug} projectId={project.id} />
  			<RecentIssuesSection issues={recentIssues} />
  			<RecentWikiSection pages={recentWiki} />
@@ -2328,10 +2495,10 @@ index 734d95b..231451b 100644
  				ref={containerRef}
 diff --git a/apps/web/src/islands/ResourceLimits.test.tsx b/apps/web/src/islands/ResourceLimits.test.tsx
 new file mode 100644
-index 0000000..7f43e15
+index 0000000..138372a
 --- /dev/null
 +++ b/apps/web/src/islands/ResourceLimits.test.tsx
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,143 @@
 +// ResourceLimits island — mock-fetch tests.
 +//
 +// The island fetches GET /api/admin/resource-limits once and renders each
@@ -2426,6 +2593,31 @@ index 0000000..7f43e15
 +		expect(within(r2).getByText(/10 GB-month \/ month/)).toBeTruthy();
 +	});
 +
++	it("shows the honest size note on the D1 card when D1 exposes no size", async () => {
++		const payload = {
++			...PAYLOAD,
++			resources: PAYLOAD.resources.map((r) =>
++				r.id === "d1"
++					? {
++							...r,
++							usage: { ...(r.usage as object), sizeBytes: null },
++							usageNote:
++								"Database size is not visible from inside the Worker — D1 only exposes schema PRAGMAs, not storage size. The row counts above are measured live.",
++						}
++					: r
++			),
++		};
++		mockFetch(payload);
++		render(<ResourceLimits workspaceSlug="projektor" />);
++
++		const d1 = await screen.findByTestId("resource-d1");
++		expect(within(d1).getByText("15")).toBeTruthy();
++		expect(within(d1).queryByText(/KiB|MiB|GiB/)).toBeNull();
++		expect(
++			within(d1).getByText(/Database size is not visible from inside the Worker/)
++		).toBeTruthy();
++	});
++
 +	it("shows the API's usage note where usage is not visible from inside the app", async () => {
 +		mockFetch(PAYLOAD);
 +		render(<ResourceLimits workspaceSlug="projektor" />);
@@ -2452,10 +2644,10 @@ index 0000000..7f43e15
 +});
 diff --git a/apps/web/src/islands/ResourceLimits.tsx b/apps/web/src/islands/ResourceLimits.tsx
 new file mode 100644
-index 0000000..eb593bb
+index 0000000..7b15e25
 --- /dev/null
 +++ b/apps/web/src/islands/ResourceLimits.tsx
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,192 @@
 +import { useEffect, useState } from "preact/hooks";
 +import { apiFetch } from "../utils/api-client";
 +
@@ -2523,6 +2715,7 @@ index 0000000..eb593bb
 +						</>
 +					)}
 +				</p>
++				{resource.usageNote && <p class="m-0 mt-1 text-sm text-text-muted">{resource.usageNote}</p>}
 +				<details class="mt-2">
 +					<summary class="text-sm text-text-muted cursor-pointer">
 +						Rows per table ({usage.tables.length})
@@ -3872,6 +4065,102 @@ index 0000000..6693963
 +    <ResourceLimits client:load workspaceSlug={workspaceSlug} />
 +  </div>
 +</Base>
+diff --git a/apps/web/src/utils/api-client.test.ts b/apps/web/src/utils/api-client.test.ts
+index 5db4af5..3a87bc0 100644
+--- a/apps/web/src/utils/api-client.test.ts
++++ b/apps/web/src/utils/api-client.test.ts
+@@ -114,6 +114,37 @@ describe("apiFetch", () => {
+ 		);
+ 	});
+ 
++	it("retries a DELETE once when fetch rejects, then succeeds", async () => {
++		const fetchMock = vi
++			.fn()
++			.mockRejectedValueOnce(new TypeError("Failed to fetch"))
++			.mockResolvedValue({ ok: true, status: 204 });
++		vi.stubGlobal("fetch", fetchMock);
++
++		await expect(apiFetch("/api/issues/i1", { method: "DELETE" })).resolves.toBeUndefined();
++		expect(fetchMock).toHaveBeenCalledTimes(2);
++	});
++
++	it("throws ApiOfflineError when the DELETE retry also rejects", async () => {
++		const fetchMock = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
++		vi.stubGlobal("fetch", fetchMock);
++
++		await expect(apiFetch("/api/issues/i1", { method: "DELETE" })).rejects.toBeInstanceOf(
++			ApiOfflineError
++		);
++		expect(fetchMock).toHaveBeenCalledTimes(2);
++	});
++
++	it("does not retry a POST when fetch rejects", async () => {
++		const fetchMock = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
++		vi.stubGlobal("fetch", fetchMock);
++
++		await expect(apiFetch("/api/issues/i1", { method: "POST" })).rejects.toBeInstanceOf(
++			ApiOfflineError
++		);
++		expect(fetchMock).toHaveBeenCalledTimes(1);
++	});
++
+ 	it("reloads the page and never settles on a 401 (expired Cloudflare Access session)", async () => {
+ 		vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 401 }));
+ 		const reload = vi.fn();
+diff --git a/apps/web/src/utils/api-client.ts b/apps/web/src/utils/api-client.ts
+index 6b9d689..c4d7644 100644
+--- a/apps/web/src/utils/api-client.ts
++++ b/apps/web/src/utils/api-client.ts
+@@ -200,6 +200,30 @@ async function describeApiError(res: Response): Promise<string> {
+ 	return String(res.status);
+ }
+ 
++// A fetch that rejects got no response at all — the request may have reached
++// the Worker or died on the way, so only an idempotent method may be retried.
++// Browser verification of the v11 delete button saw the first DELETE of two
++// different issues fail this way and the manual retry succeed, both times after
++// the tab had sat blocked on the native confirm dialog for ~2 minutes; the
++// in-app confirm (DeleteIssueButton) removes that stall, and this one retry
++// covers the remaining transient class instead of making the user retry by hand.
++// POST/PATCH/PUT are never retried: a lost response there must not re-run a
++// non-idempotent mutation.
++async function fetchWithTransientRetry(
++	path: string,
++	method: string,
++	opts: ApiFetchOpts,
++	isFormData: boolean
++): Promise<Response> {
++	try {
++		return await fetch(path, buildRequestInit(method, opts, isFormData));
++	} catch (e) {
++		if (method !== "DELETE") throw e;
++		await new Promise((resolve) => setTimeout(resolve, 200));
++		return fetch(path, buildRequestInit(method, opts, isFormData));
++	}
++}
++
+ async function apiFetchUncached<T>(
+ 	path: string,
+ 	opts: ApiFetchOpts,
+@@ -209,7 +233,17 @@ async function apiFetchUncached<T>(
+ 	const isFormData = opts.body instanceof FormData;
+ 	let res: Response;
+ 	try {
+-		res = await fetch(path, buildRequestInit(method, opts, isFormData));
++		// Only DELETE goes through the retry wrapper: the extra await in it
++		// adds a microtask tick to the resolution chain, and on the shared
++		// GET path that tick delayed the in-flight-GET dedupe entry's
++		// clearing past a remount's fetch — the remount joined the
++		// still-pending fetch instead of issuing its own (IssueList date
++		// filter test, PROJ-212). Every other method keeps the exact
++		// original fetch call so shared timing is untouched.
++		res =
++			method === "DELETE"
++				? await fetchWithTransientRetry(path, method, opts, isFormData)
++				: await fetch(path, buildRequestInit(method, opts, isFormData));
+ 	} catch {
+ 		if (reauthReloadInFlight) return new Promise<T>(() => {});
+ 		throw new ApiOfflineError(path, method);
 diff --git a/apps/web/src/utils/project-color.test.ts b/apps/web/src/utils/project-color.test.ts
 new file mode 100644
 index 0000000..55fbbe2

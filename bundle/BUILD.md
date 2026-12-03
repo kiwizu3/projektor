@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.2)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.3)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -18,6 +18,21 @@ carries local changes that are not in any upstream release:
   limits (D1, KV, R2, Workers, Durable Objects, Access) with Free-plan limits
   as of December 2026 and measured usage where the Worker can see it, via the
   new read-only `GET /api/admin/resource-limits` (admin-only)
+- Defect fixes from v11 browser verification (custom.3):
+  - Delete uses an in-app confirm dialog (shared `Dialog`) instead of
+    `window.confirm`, which native dialogs in the verification shell made
+    invisible and which blocked the main thread; Cancel leaves the issue
+    untouched, Confirm deletes and returns to the project's issues
+  - DELETE retries once after 200 ms on a transient fetch failure
+    (`ApiOfflineError` on first attempt, retry then succeeding); only DELETE
+    is retried — the retry is scoped to DELETE at the call site so the extra
+    await tick cannot disturb the shared GET path's dedupe timing
+  - Project settings colour picker: the selected swatch now shows a
+    checkmark as well as the ring, and None has a visible selected state, so
+    a project with no colour set can no longer be misread as Purple
+  - Resource limits D1 card: honest "not visible from inside the Worker"
+    note when no size is measured (D1 exposes schema PRAGMAs only, no
+    storage size), instead of implying a limit figure is a measurement
 
 ## How it was produced
 
@@ -29,20 +44,27 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.2
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.3
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
 stages `worker.js`, `web/`, `migrations/` under `dist/release-stage/`. Those
 three were copied here verbatim.
 
-- Web tests at build time: 90 files, 1090 tests, all passed (two consecutive
-  clean runs; one earlier full run had a single unreproduced failure).
+- Web tests at build time: 90 files, 1096 tests, all passed (exit 0; one
+  earlier full run had a single unreproduced jsdom/CodeMirror unhandled
+  error in MarkdownEditor.test.tsx, which did not recur).
 - API tests at build time: 133 files, 2399 tests, all passed.
-- Type-check (`pnpm turbo type-check`) and lint (`pnpm lint`) green. Note:
-  `astro check` OOMs when a stale `apps/web/dist/` is present (it type-checks
-  the built output too) — the check was run with `dist/` removed, as on a
-  fresh checkout.
+- Type-check (`tsc --noEmit` per package; `pnpm turbo type-check` itself
+  fails on this machine because nested pnpm tries to self-install
+  pnpm@10.18.0 and hits an EPERM chown — run the per-package checks with
+  `npm_config_manage_package_manager_versions=false`) and lint
+  (`pnpm lint`) green. Note: `astro check` OOMs when a stale `apps/web/dist/`
+  is present (it type-checks the built output too) — the check was run with
+  `dist/` removed, as on a fresh checkout.
+- `gen:docs` run (via the `tsx scripts/...` steps directly — nested pnpm
+  hits the same EPERM); idempotent on a second run, no diff beyond the new
+  resource-limits endpoint's footprint.
 
 ## What cf-build.sh does with this
 

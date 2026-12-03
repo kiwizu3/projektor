@@ -1,0 +1,1 @@
+import{c as e,o as t}from"./preact-signals.CXuvA3qT.js";import{r as n}from"./api-client.DOVnFDZd.js";var r=`public-viewer@projektor.local`;function i(i){let[a,o]=t(!1);return e(()=>{let e=!1;return n(`/auth/me`,{workspaceSlug:i,on401:`throw`}).then(t=>{e||o(t.user.email===r)}).catch(()=>{}),()=>{e=!0}},[i]),a}export{i as n,r as t};

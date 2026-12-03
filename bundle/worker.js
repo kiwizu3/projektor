@@ -48631,7 +48631,11 @@ async function getResourceLimits(ctx) {
         name: "D1 \u2014 projektor",
         binding: "DB",
         usage: d1,
-        usageNote: null,
+        // The row counts above are measured live, but the database size
+        // is not: D1 does not expose storage pragmas from inside the
+        // Worker. Say so on the card instead of letting the limit
+        // figures read as if a size had been measured.
+        usageNote: d1.sizeBytes === null ? "Database size is not visible from inside the Worker \u2014 D1 only exposes schema PRAGMAs, not storage size. The row counts above are measured live." : null,
         limits: [
           { label: "Rows read", value: "5,000,000 / day" },
           { label: "Rows written", value: "100,000 / day" },
@@ -51293,7 +51297,7 @@ var PluginRegistry = class {
 var pluginRegistry = new PluginRegistry();
 
 // src/routes/mcp.ts
-var SERVER_VERSION = true ? "0.11.4-custom.2" : "dev";
+var SERVER_VERSION = true ? "0.11.4-custom.3" : "dev";
 var TOOLS_LIST_TTL_MS = 6e4;
 var TOOLS_LIST_CACHE_SCOPE = "private";
 function buildServerInstructions(workflowVersion) {
