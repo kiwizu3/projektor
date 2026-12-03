@@ -1,0 +1,1 @@
+function e(e,t){return e?`${e}-${t}`:String(t)}function t(e){return e.trim().toUpperCase()}function n(e){return/^[A-Z][A-Z0-9]*-\d+$/.test(e)}export{n,t as r,e as t};

@@ -1,0 +1,1 @@
+var e=[`urgent`,`high`,`medium`,`low`,`none`].map(e=>({value:e,label:e}));export{e as t};

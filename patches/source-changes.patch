@@ -1,0 +1,1870 @@
+diff --git a/apps/api/src/operations/projects.ts b/apps/api/src/operations/projects.ts
+index dba9a90..cb6c77f 100644
+--- a/apps/api/src/operations/projects.ts
++++ b/apps/api/src/operations/projects.ts
+@@ -63,7 +63,7 @@ export const projectOperations = [
+ 		tier: "write",
+ 		minRole: "admin",
+ 		summary:
+-			"Update a project name, description, archived state, or epic-closing behaviour (owner/admin only). Set archived: true to hide it from the default project list, false to restore it. " +
++			"Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin only). Set archived: true to hide it from the default project list, false to restore it. " +
+ 			"epicAutoClose: true closes an epic automatically when its last child is done/cancelled; false (default) makes update_issue/finish_work return parentReadyToClose:{ref} instead.",
+ 		input: UpdateProjectSchema.extend({ id: z.string().meta({ description: "Project ID" }) }),
+ 		run: (ctx, { id, ...fields }) => updateProject(ctx, id, fields),
+diff --git a/apps/api/src/schemas/projects.ts b/apps/api/src/schemas/projects.ts
+index 0d99797..d8b38cb 100644
+--- a/apps/api/src/schemas/projects.ts
++++ b/apps/api/src/schemas/projects.ts
+@@ -20,6 +20,8 @@ export const CreateProjectSchema = z.object({
+ 	agentWipLimit: z.number().int().min(1).max(100).nullable().optional().meta({
+ 		description: "Max issues one agent may hold in this project (null = workspace default)",
+ 	}),
++	// Optional display colour (hex or named), used to tint the project key badge.
++	color: z.string().max(50).optional().meta({ description: "Optional color (hex or named)" }),
+ });
+ 
+ export const UpdateProjectSchema = CreateProjectSchema.partial().extend({
+@@ -28,6 +30,13 @@ export const UpdateProjectSchema = CreateProjectSchema.partial().extend({
+ 		description: "New project key (changes the prefix of the project's issue refs)",
+ 	}),
+ 	archived: z.boolean().optional().meta({ description: "Archive (true) or unarchive (false)" }),
++	// Colour: null clears a previously set colour.
++	color: z
++		.string()
++		.max(50)
++		.nullable()
++		.optional()
++		.meta({ description: "New project color (hex or named; null clears it)" }),
+ 	// PROJ-962: close an epic automatically when its last child is done/cancelled.
+ 	epicAutoClose: z.boolean().optional().meta({
+ 		description:
+diff --git a/apps/api/src/services/projects.ts b/apps/api/src/services/projects.ts
+index b552527..d266827 100644
+--- a/apps/api/src/services/projects.ts
++++ b/apps/api/src/services/projects.ts
+@@ -69,6 +69,7 @@ export interface ProjectSummary {
+ 	key: string;
+ 	slug: string | null;
+ 	description: string | null;
++	color: string | null;
+ 	workspace_id: string;
+ 	workspace_name: string;
+ 	workspace_slug: string;
+@@ -92,6 +93,7 @@ export async function listProjectsAcrossWorkspaces(
+         p.key,
+         p.slug,
+         p.description,
++        p.color,
+         p.archived_at,
+         p.created_at,
+         p.updated_at,
+@@ -117,7 +119,7 @@ export async function listProjectsAcrossWorkspaces(
+               JOIN group_project_grants gpg ON gpg.group_id = ugm.group_id
+               WHERE ugm.user_id = ? AND gpg.project_id = p.id))
+         ${includeArchived ? "" : "AND p.archived_at IS NULL"}
+-      GROUP BY p.id, p.name, p.key, p.slug, p.description, p.archived_at, p.created_at, p.updated_at,
++      GROUP BY p.id, p.name, p.key, p.slug, p.description, p.color, p.archived_at, p.created_at, p.updated_at,
+                w.id, w.name, w.slug
+       ORDER BY w.slug, p.name`
+ 		)
+@@ -229,7 +231,7 @@ export async function createProject(ctx: ServiceCtx, input: unknown) {
+ 	const parsed = CreateProjectSchema.safeParse(input);
+ 	if (!parsed.success) throw new ValidationError(parsed.error.flatten());
+ 
+-	const { name, key, description, agentWipLimit } = parsed.data;
++	const { name, key, description, agentWipLimit, color } = parsed.data;
+ 
+ 	const orm = drizzle(ctx.db, { schema });
+ 	const existing = await orm
+@@ -251,13 +253,14 @@ export async function createProject(ctx: ServiceCtx, input: unknown) {
+ 		slug,
+ 		description: description ?? null,
+ 		agentWipLimit: agentWipLimit ?? null,
++		color: color ?? null,
+ 		createdAt: now,
+ 		updatedAt: now,
+ 	});
+ 
+ 	await recordActivity(ctx, { entityType: "project", entityId: id, action: "created" });
+ 	await invalidateProjectsCache(ctx);
+-	return { id, name, key, slug };
++	return { id, name, key, slug, color: color ?? null };
+ }
+ 
+ export async function updateProject(ctx: ServiceCtx, id: string, input: unknown) {
+@@ -273,6 +276,7 @@ export async function updateProject(ctx: ServiceCtx, id: string, input: unknown)
+ 	if (parsed.data.key !== undefined) setObj.key = parsed.data.key;
+ 	if (parsed.data.description !== undefined) setObj.description = parsed.data.description;
+ 	if (parsed.data.agentWipLimit !== undefined) setObj.agentWipLimit = parsed.data.agentWipLimit;
++	if (parsed.data.color !== undefined) setObj.color = parsed.data.color;
+ 	if (parsed.data.epicAutoClose !== undefined) setObj.epicAutoClose = parsed.data.epicAutoClose;
+ 	if (parsed.data.archived !== undefined) setObj.archivedAt = parsed.data.archived ? now : null;
+ 
+diff --git a/apps/api/src/test/migrations.ts b/apps/api/src/test/migrations.ts
+index 9f7172d..b210d44 100644
+--- a/apps/api/src/test/migrations.ts
++++ b/apps/api/src/test/migrations.ts
+@@ -83,6 +83,7 @@ import m0079 from "../../../../packages/db/migrations/0079_issue_labels.sql?raw"
+ import m0080 from "../../../../packages/db/migrations/0080_issues_open_by_project_idx.sql?raw";
+ import m0081 from "../../../../packages/db/migrations/0081_issues_open_by_workspace_idx.sql?raw";
+ import m0082 from "../../../../packages/db/migrations/0082_comment_agent_session.sql?raw";
++import m0083 from "../../../../packages/db/migrations/0083_project_color.sql?raw";
+ 
+ export const MIGRATIONS = [
+ 	m0000,
+@@ -168,4 +169,5 @@ export const MIGRATIONS = [
+ 	m0080,
+ 	m0081,
+ 	m0082,
++	m0083,
+ ];
+diff --git a/apps/api/src/test/projects.test.ts b/apps/api/src/test/projects.test.ts
+index f46d4db..9c83793 100644
+--- a/apps/api/src/test/projects.test.ts
++++ b/apps/api/src/test/projects.test.ts
+@@ -275,6 +275,63 @@ describe("Projects REST", () => {
+ 		expect(patchRes.status).toBe(200);
+ 	});
+ 
++	it("POST /api/projects stores a color and GET returns it", async () => {
++		const createRes = await SELF.fetch("http://localhost/api/projects", {
++			method: "POST",
++			headers: ownerHeaders,
++			body: JSON.stringify({ name: "Coloured", key: "COLOUR", color: "#e5484d" }),
++		});
++		expect(createRes.status).toBe(201);
++		const created = (await createRes.json()) as { id: string; color: string | null };
++		expect(created.color).toBe("#e5484d");
++
++		const getRes = await SELF.fetch(`http://localhost/api/projects/${created.id}`, {
++			headers: ownerHeaders,
++		});
++		expect(((await getRes.json()) as { color: string | null }).color).toBe("#e5484d");
++	});
++
++	it("PATCH /api/projects/:id sets and clears a color", async () => {
++		const createRes = await SELF.fetch("http://localhost/api/projects", {
++			method: "POST",
++			headers: ownerHeaders,
++			body: JSON.stringify({ name: "Tint", key: "TINT" }),
++		});
++		const { id } = (await createRes.json()) as { id: string };
++		const get = async () =>
++			(await (
++				await SELF.fetch(`http://localhost/api/projects/${id}`, { headers: ownerHeaders })
++			).json()) as { color: string | null };
++
++		expect((await get()).color).toBeNull();
++		const setRes = await SELF.fetch(`http://localhost/api/projects/${id}`, {
++			method: "PATCH",
++			headers: ownerHeaders,
++			body: JSON.stringify({ color: "#0090ff" }),
++		});
++		expect(setRes.status).toBe(200);
++		await resetRateLimits();
++		expect((await get()).color).toBe("#0090ff");
++
++		const clearRes = await SELF.fetch(`http://localhost/api/projects/${id}`, {
++			method: "PATCH",
++			headers: ownerHeaders,
++			body: JSON.stringify({ color: null }),
++		});
++		expect(clearRes.status).toBe(200);
++		await resetRateLimits();
++		expect((await get()).color).toBeNull();
++	});
++
++	it("POST /api/projects returns 400 for a color over 50 characters", async () => {
++		const res = await SELF.fetch("http://localhost/api/projects", {
++			method: "POST",
++			headers: ownerHeaders,
++			body: JSON.stringify({ name: "Long", key: "LONGC", color: `#${"a".repeat(51)}` }),
++		});
++		expect(res.status).toBe(400);
++	});
++
+ 	it("PATCH /api/projects/:id returns 409 when renaming the key onto another project's key (PROJ-983)", async () => {
+ 		const mk = async (name: string, key: string) =>
+ 			(await (
+diff --git a/apps/web/src/islands/IssueList-helpers.ts b/apps/web/src/islands/IssueList-helpers.ts
+index ec81cfa..3cb0e09 100644
+--- a/apps/web/src/islands/IssueList-helpers.ts
++++ b/apps/web/src/islands/IssueList-helpers.ts
+@@ -140,6 +140,7 @@ export interface CreateIssueInput {
+ 	createPriority: string;
+ 	createStatusId: string;
+ 	createTypeId: string;
++	createAssigneeId: string;
+ }
+ 
+ export function buildCreateIssuePayload(input: CreateIssueInput): Record<string, unknown> {
+@@ -150,6 +151,7 @@ export function buildCreateIssuePayload(input: CreateIssueInput): Record<string,
+ 		priority: input.createPriority,
+ 		statusId: input.createStatusId || undefined,
+ 		typeId: input.createTypeId || undefined,
++		assigneeId: input.createAssigneeId || undefined,
+ 	};
+ }
+ 
+@@ -168,19 +170,23 @@ export function buildOptimisticIssue(
+ 		projects: ProjectLookup[];
+ 		statuses: StatusLookup[];
+ 		taskTypes: TaskTypeLookup[];
++		members?: Array<{ id: string; name: string | null; email: string }>;
+ 	}>
+ ): Issue {
+ 	const proj = lookups.projects.find((p) => p.id === input.createProjectId);
+ 	const chosenStatus = lookups.statuses.find((s) => s.id === input.createStatusId);
+ 	const chosenType = lookups.taskTypes.find((t) => t.id === input.createTypeId);
++	const chosenAssignee = input.createAssigneeId
++		? lookups.members?.find((m) => m.id === input.createAssigneeId)
++		: undefined;
+ 	const now = Math.floor(Date.now() / 1000);
+ 	return {
+ 		id: created.id,
+ 		number: created.number,
+ 		title: input.createTitle.trim(),
+ 		priority: input.createPriority,
+-		assignee_id: null,
+-		assignee_name: null,
++		assignee_id: chosenAssignee?.id ?? null,
++		assignee_name: chosenAssignee ? (chosenAssignee.name ?? chosenAssignee.email) : null,
+ 		parent_id: null,
+ 		project_id: input.createProjectId,
+ 		project_key: proj?.key ?? null,
+diff --git a/apps/web/src/islands/ProjectLanding.test.tsx b/apps/web/src/islands/ProjectLanding.test.tsx
+index e736ec2..9212a11 100644
+--- a/apps/web/src/islands/ProjectLanding.test.tsx
++++ b/apps/web/src/islands/ProjectLanding.test.tsx
+@@ -15,6 +15,7 @@ const PROJECT = {
+ 	key: "PROJ",
+ 	slug: "projektor",
+ 	description: "An issue tracker.",
++	color: null,
+ 	archivedAt: null,
+ 	workspaceId: "w1",
+ 	createdAt: 0,
+@@ -242,4 +243,63 @@ describe("ProjectLanding — public read-only demo viewer (PROJ-580)", () => {
+ 		expect(await screen.findByRole("button", { name: "Archive" })).toBeTruthy();
+ 		expect(screen.getByLabelText("Edit project description")).toBeTruthy();
+ 	});
++
++	it("hides the colour picker for the public viewer", async () => {
++		history.replaceState(null, "", "?id=p1");
++		mockFetchProject([], [], undefined, PROJECT, [PROJECT], "public-viewer@projektor.local");
++		render(<ProjectLanding />);
++		await screen.findByText("An issue tracker.");
++
++		expect(screen.queryByLabelText("Project colour")).toBeNull();
++	});
++
++	it("sets the project colour from the picker and tints the key badge", async () => {
++		history.replaceState(null, "", "?id=p1");
++		const fetchMock = mockFetchProject(
++			[],
++			[],
++			undefined,
++			PROJECT,
++			[PROJECT],
++			"real-user@example.com"
++		);
++		render(<ProjectLanding />);
++		await screen.findByRole("heading", { name: "Projektor" });
++
++		fireEvent.click(screen.getByRole("button", { name: "Set colour Blue" }));
++		await vi.waitFor(() =>
++			expect(screen.getByText("PROJ").style.borderColor).toBe("rgb(0, 144, 255)")
++		);
++		const patch = fetchMock.mock.calls.find(
++			([, opts]) =>
++				(opts as RequestInit | undefined)?.method === "PATCH" &&
++				JSON.parse(String((opts as RequestInit).body)).color === "#0090ff"
++		);
++		expect(patch).toBeTruthy();
++	});
++
++	it("clears the project colour from the picker", async () => {
++		history.replaceState(null, "", "?id=p1");
++		const coloured = { ...PROJECT, color: "#e5484d" };
++		const fetchMock = mockFetchProject(
++			[],
++			[],
++			undefined,
++			coloured,
++			[coloured],
++			"real-user@example.com"
++		);
++		render(<ProjectLanding />);
++		await screen.findByRole("heading", { name: "Projektor" });
++		expect(screen.getByText("PROJ").style.borderColor).toBe("rgb(229, 72, 77)");
++
++		fireEvent.click(screen.getByRole("button", { name: "None" }));
++		await vi.waitFor(() => expect(screen.getByText("PROJ").style.borderColor).toBe(""));
++		const patch = fetchMock.mock.calls.find(
++			([, opts]) =>
++				(opts as RequestInit | undefined)?.method === "PATCH" &&
++				JSON.parse(String((opts as RequestInit).body)).color === null
++		);
++		expect(patch).toBeTruthy();
++	});
+ });
+diff --git a/apps/web/src/islands/ProjectLanding.tsx b/apps/web/src/islands/ProjectLanding.tsx
+index 74d03b6..eec0ea9 100644
+--- a/apps/web/src/islands/ProjectLanding.tsx
++++ b/apps/web/src/islands/ProjectLanding.tsx
+@@ -9,6 +9,7 @@ import {
+ } from "../lib/project-context";
+ import { statusDisplayName } from "../lib/status";
+ import { apiFetch } from "../utils/api-client";
++import { PROJECT_COLORS, projectBadgeStyle } from "../utils/project-color";
+ import { usePublicViewer } from "../utils/public-viewer";
+ import ProjectFlowCharts from "./ProjectFlowCharts";
+ import { Button } from "./ui/Button";
+@@ -19,6 +20,8 @@ interface Project {
+ 	key: string;
+ 	slug: string | null;
+ 	description: string | null;
++	/** Optional display colour (hex or named); null = no colour. */
++	color: string | null;
+ 	archivedAt: number | null;
+ 	workspaceId: string;
+ 	createdAt: number;
+@@ -162,6 +165,89 @@ function useDescriptionEditing(
+ 	};
+ }
+ 
++/** PATCHes the project colour (null clears it) and reports it back via onSaved. */
++function useProjectColor(
++	project: Project | null,
++	workspaceSlug: string | undefined,
++	onSaved: (color: string | null) => void
++) {
++	const [saving, setSaving] = useState(false);
++	const [saveError, setSaveError] = useState<string | null>(null);
++
++	async function saveColor(color: string | null) {
++		if (!project || saving) return;
++		setSaving(true);
++		setSaveError(null);
++		try {
++			await apiFetch(`/api/projects/${project.id}`, {
++				method: "PATCH",
++				workspaceSlug,
++				body: { color },
++			});
++			onSaved(color);
++		} catch (e) {
++			setSaveError(`Save failed: ${String(e)}`);
++		} finally {
++			setSaving(false);
++		}
++	}
++
++	return { saving, saveError, saveColor };
++}
++
++/** Preset swatch row + "None" (clear). Shown only to editors, next to the description. */
++function ProjectColorPicker({
++	color,
++	saving,
++	saveError,
++	onPick,
++}: {
++	color: string | null;
++	saving: boolean;
++	saveError: string | null;
++	onPick: (color: string | null) => void;
++}) {
++	return (
++		<fieldset class="mt-3 border-0 p-0 m-0" aria-label="Project colour">
++			<div class="text-xs font-semibold text-text-muted uppercase tracking-[0.05em] mb-2">
++				Colour
++			</div>
++			<div class="flex items-center gap-2 flex-wrap">
++				{PROJECT_COLORS.map((c) => (
++					<button
++						key={c.value}
++						type="button"
++						title={c.name}
++						aria-label={`Set colour ${c.name}`}
++						aria-pressed={color === c.value}
++						disabled={saving}
++						onClick={() => onPick(c.value)}
++						class="w-6 h-6 rounded-full border-2 cursor-pointer disabled:opacity-50"
++						style={{
++							backgroundColor: c.value,
++							borderColor: color === c.value ? "var(--text-base)" : "transparent",
++						}}
++					/>
++				))}
++				<button
++					type="button"
++					disabled={saving}
++					aria-pressed={color == null}
++					onClick={() => onPick(null)}
++					class="text-xs px-2 py-1 rounded border border-border bg-surface text-text-muted cursor-pointer disabled:opacity-50"
++				>
++					None
++				</button>
++			</div>
++			{saveError && (
++				<p role="alert" class="m-0 mt-1 text-xs text-red-600">
++					{saveError}
++				</p>
++			)}
++		</fieldset>
++	);
++}
++
+ function DescriptionEditor({
+ 	project,
+ 	editingDesc,
+@@ -407,6 +493,14 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+ 		setProject((prev) => (prev ? { ...prev, description } : prev))
+ 	);
+ 
++	const {
++		saving: colorSaving,
++		saveError: colorSaveError,
++		saveColor,
++	} = useProjectColor(project, workspaceSlug, (color) =>
++		setProject((prev) => (prev ? { ...prev, color } : prev))
++	);
++
+ 	const [archiving, setArchiving] = useState(false);
+ 	const toggleArchived = useCallback(async () => {
+ 		if (!project || archiving) return;
+@@ -477,7 +571,9 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+ 
+ 				<div class="flex items-center gap-3 mb-2">
+ 					<h1 class="m-0 text-2xl font-bold text-text-base">{project.name}</h1>
+-					<span class={KEY_BADGE_CLASS}>{project.key}</span>
++					<span class={KEY_BADGE_CLASS} style={projectBadgeStyle(project.color)}>
++						{project.key}
++					</span>
+ 					{project.archivedAt != null && <span class={KEY_BADGE_CLASS}>Archived</span>}
+ 					{!isPublicViewer && (
+ 						<Button
+@@ -506,6 +602,14 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+ 						onStartEdit={startEditDesc}
+ 						canEdit={!isPublicViewer}
+ 					/>
++					{!isPublicViewer && (
++						<ProjectColorPicker
++							color={project.color}
++							saving={colorSaving}
++							saveError={colorSaveError}
++							onPick={saveColor}
++						/>
++					)}
+ 				</div>
+ 			</header>
+ 
+diff --git a/apps/web/src/islands/ProjectList.test.tsx b/apps/web/src/islands/ProjectList.test.tsx
+index 092a479..c4e0e9c 100644
+--- a/apps/web/src/islands/ProjectList.test.tsx
++++ b/apps/web/src/islands/ProjectList.test.tsx
+@@ -35,6 +35,7 @@ const PROJECT = {
+ 	name: "Projektor",
+ 	key: "PROJ",
+ 	description: "An issue tracker",
++	color: null,
+ 	workspace_id: "w1",
+ 	workspace_name: "WS",
+ 	workspace_slug: "ws",
+@@ -66,6 +67,20 @@ describe("ProjectList", () => {
+ 		expect(screen.getByText("3 open")).toBeTruthy();
+ 	});
+ 
++	it("tints the card's key badge with the project's colour", async () => {
++		mockFetchOk([{ ...PROJECT, color: "#46a758" }]);
++		render(<ProjectList />);
++		await screen.findByText("Projektor");
++		expect(screen.getByText("PROJ").style.borderColor).toBe("rgb(70, 167, 88)");
++	});
++
++	it("leaves the card's key badge untinted when the project has no colour", async () => {
++		mockFetchOk([PROJECT]);
++		render(<ProjectList />);
++		await screen.findByText("Projektor");
++		expect(screen.getByText("PROJ").style.borderColor).toBe("");
++	});
++
+ 	it("splits the count into open and backlog when the project has backlog issues (PROJ-849)", async () => {
+ 		mockFetchOk([{ ...PROJECT, open_issue_count: 10, backlog_issue_count: 4 }]);
+ 		render(<ProjectList />);
+diff --git a/apps/web/src/islands/ProjectList.tsx b/apps/web/src/islands/ProjectList.tsx
+index 03b32c5..1daf51c 100644
+--- a/apps/web/src/islands/ProjectList.tsx
++++ b/apps/web/src/islands/ProjectList.tsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useRef, useState } from "preact/hooks";
+ import { useAccessGate } from "../utils/access-gate";
+ import { apiFetch } from "../utils/api-client";
++import { projectBadgeStyle } from "../utils/project-color";
+ import { usePublicViewer } from "../utils/public-viewer";
+ import AccessPending from "./AccessPending";
+ import { Button } from "./ui/Button";
+@@ -16,6 +17,8 @@ interface Project {
+ 	key: string;
+ 	slug: string | null;
+ 	description: string | null;
++	/** Optional display colour (hex or named); null = no colour. */
++	color: string | null;
+ 	workspace_id: string;
+ 	workspace_name: string;
+ 	workspace_slug: string;
+@@ -183,14 +186,17 @@ function useProjectCreateForm(workspaceSlug: string | undefined, onCreated: (p:
+ 		setSubmitting(true);
+ 
+ 		try {
+-			const created = await apiFetch<{ id: string; name: string; key: string; slug: string }>(
+-				"/api/projects",
+-				{
+-					method: "POST",
+-					workspaceSlug,
+-					body: { name, key, description },
+-				}
+-			);
++			const created = await apiFetch<{
++				id: string;
++				name: string;
++				key: string;
++				slug: string;
++				color: string | null;
++			}>("/api/projects", {
++				method: "POST",
++				workspaceSlug,
++				body: { name, key, description },
++			});
+ 
+ 			onCreated({
+ 				id: created.id,
+@@ -198,6 +204,7 @@ function useProjectCreateForm(workspaceSlug: string | undefined, onCreated: (p:
+ 				key: created.key,
+ 				slug: created.slug,
+ 				description: description ?? null,
++				color: created.color ?? null,
+ 				archived_at: null,
+ 				workspace_id: "",
+ 				workspace_name: "",
+@@ -258,7 +265,9 @@ function ProjectCard({ project }: { project: Project }) {
+ 		>
+ 			<div class="flex items-center gap-2">
+ 				<span class="font-bold text-text-base text-base">{project.name}</span>
+-				<span class={KEY_BADGE_CLASS}>{project.key}</span>
++				<span class={KEY_BADGE_CLASS} style={projectBadgeStyle(project.color)}>
++					{project.key}
++				</span>
+ 				{archived && <span class={KEY_BADGE_CLASS}>Archived</span>}
+ 			</div>
+ 			<span class="text-xs text-text-muted">{countLabel}</span>
+diff --git a/apps/web/src/islands/ProjectNav.test.tsx b/apps/web/src/islands/ProjectNav.test.tsx
+index 7cdd13d..ad57bb5 100644
+--- a/apps/web/src/islands/ProjectNav.test.tsx
++++ b/apps/web/src/islands/ProjectNav.test.tsx
+@@ -6,7 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import { __resetProjectStoreForTests } from "../lib/project-context";
+ import ProjectNav from "./ProjectNav";
+ 
+-const PROJECT = { id: "p1", key: "PROJ", name: "Projektor", slug: "projektor" };
++const PROJECT: {
++	id: string;
++	key: string;
++	name: string;
++	slug: string;
++	color: string | null;
++} = { id: "p1", key: "PROJ", name: "Projektor", slug: "projektor", color: null };
+ 
+ function mockFetchProject(project: typeof PROJECT | null) {
+ 	vi.stubGlobal(
+@@ -74,6 +80,22 @@ describe("ProjectNav", () => {
+ 		expect(screen.getByText("PROJ")).toBeTruthy();
+ 	});
+ 
++	it("tints the key badge with the project's colour", async () => {
++		window.history.pushState({}, "", "/issues?id=p1");
++		mockFetchProject({ ...PROJECT, color: "#e5484d" });
++		render(<ProjectNav />);
++		await screen.findByText("Projektor");
++		expect(screen.getByText("PROJ").style.borderColor).toBe("rgb(229, 72, 77)");
++	});
++
++	it("leaves the key badge untinted when the project has no colour", async () => {
++		window.history.pushState({}, "", "/issues?id=p1");
++		mockFetchProject(PROJECT);
++		render(<ProjectNav />);
++		await screen.findByText("Projektor");
++		expect(screen.getByText("PROJ").style.borderColor).toBe("");
++	});
++
+ 	it("marks the tab matching the current pathname as active", async () => {
+ 		window.history.pushState({}, "", "/issues?id=p1");
+ 		mockFetchProject(PROJECT);
+@@ -165,6 +187,25 @@ describe("ProjectNav", () => {
+ 		expect(screen.queryByRole("button", { name: /about epic/i })).toBeNull();
+ 	});
+ 
++	it("scopes every tab to the current project", async () => {
++		window.history.pushState({}, "", "/issues?id=p1");
++		mockFetchProject(PROJECT);
++		render(<ProjectNav />);
++		await screen.findByText("Projektor");
++		expect(screen.getByRole("link", { name: "Overview" }).getAttribute("href")).toBe(
++			"/projects/view/projektor"
++		);
++		// Issues filters by project key; the rest resolve the project by id.
++		expect(screen.getByRole("link", { name: "Issues" }).getAttribute("href")).toBe(
++			"/issues?project=PROJ"
++		);
++		for (const label of ["Wiki", "Sprints", "Epics", "Metrics", "Feedback"]) {
++			expect(screen.getByRole("link", { name: label }).getAttribute("href")).toBe(
++				`/${label.toLowerCase()}?projectId=p1`
++			);
++		}
++	});
++
+ 	it("renders a Feedback tab linking to /feedback?projectId", async () => {
+ 		vi.stubGlobal(
+ 			"fetch",
+@@ -182,7 +223,7 @@ describe("ProjectNav", () => {
+ 		window.history.pushState({}, "", "/metrics?projectId=p1");
+ 		render(<ProjectNav workspaceSlug="my-ws" />);
+ 		const link = (await screen.findByText("Feedback")) as HTMLAnchorElement;
+-		expect(link.getAttribute("href")).toBe("/feedback");
++		expect(link.getAttribute("href")).toBe("/feedback?projectId=p1");
+ 	});
+ });
+ 
+@@ -233,7 +274,7 @@ describe("ProjectNav — Priority+ overflow menu", () => {
+ 		expect(feedbackItem.getAttribute("aria-current")).toBe("page");
+ 	});
+ 
+-	it("opens the menu with hidden tabs' plain hrefs (no project param), and closes it on selection", async () => {
++	it("opens the menu with hidden tabs' project-scoped hrefs, and closes it on selection", async () => {
+ 		window.history.pushState({}, "", "/issues?id=p1");
+ 		mockFetchProject(PROJECT);
+ 		stubNavMeasurements(340, 90);
+@@ -245,9 +286,9 @@ describe("ProjectNav — Priority+ overflow menu", () => {
+ 		expect(menu).toBeTruthy();
+ 
+ 		const wikiItem = screen.getByRole("menuitem", { name: "Wiki" });
+-		expect(wikiItem.getAttribute("href")).toBe("/wiki");
++		expect(wikiItem.getAttribute("href")).toBe("/wiki?projectId=p1");
+ 		const feedbackItem = screen.getByRole("menuitem", { name: "Feedback" });
+-		expect(feedbackItem.getAttribute("href")).toBe("/feedback");
++		expect(feedbackItem.getAttribute("href")).toBe("/feedback?projectId=p1");
+ 
+ 		fireEvent.click(wikiItem);
+ 		expect(screen.queryByRole("menu")).toBeNull();
+diff --git a/apps/web/src/islands/ProjectNav.tsx b/apps/web/src/islands/ProjectNav.tsx
+index 734d95b..231451b 100644
+--- a/apps/web/src/islands/ProjectNav.tsx
++++ b/apps/web/src/islands/ProjectNav.tsx
+@@ -5,6 +5,7 @@ import {
+ 	type ProjectSummary,
+ 	projectError,
+ } from "../lib/project-context";
++import { projectBadgeStyle } from "../utils/project-color";
+ 
+ interface Props {
+ 	workspaceSlug?: string;
+@@ -190,10 +191,17 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 		? `/projects/view/${encodeURIComponent(project.slug)}`
+ 		: "/projects/view";
+ 
+-	const tabs = TABS.map((t) => ({
+-		...t,
+-		href: t.path === "/projects/view" ? overviewHref : t.path,
+-	}));
++	// Every tab carries the current project, so a project's tab shows that
++	// project's content instead of the workspace-wide list. Issues filters by
++	// project key (`?project=KEY`, read by useIssueFilters); the other pages
++	// resolve the current project from `?projectId=` (readUrlProjectId), so
++	// they take the project id. Overview is already scoped by its slug path.
++	const tabs = TABS.map((t) => {
++		if (t.path === "/projects/view") return { ...t, href: overviewHref };
++		if (t.path === "/issues")
++			return { ...t, href: `/issues?project=${encodeURIComponent(project.key)}` };
++		return { ...t, href: `${t.path}?projectId=${encodeURIComponent(project.id)}` };
++	});
+ 
+ 	const visibleTabs = tabs.slice(0, visibleCount);
+ 	const overflowTabs = tabs.slice(visibleCount);
+@@ -208,7 +216,9 @@ export default function ProjectNav({ workspaceSlug, pageLabel }: Props) {
+ 						{project.name}
+ 					</h2>
+ 				</a>
+-				<span class={KEY_BADGE_CLASS}>{project.key}</span>
++				<span class={KEY_BADGE_CLASS} style={projectBadgeStyle(project.color)}>
++					{project.key}
++				</span>
+ 			</div>
+ 			<nav
+ 				ref={containerRef}
+diff --git a/apps/web/src/islands/issue-list/BacklogView.tsx b/apps/web/src/islands/issue-list/BacklogView.tsx
+index 65282c7..974cc12 100644
+--- a/apps/web/src/islands/issue-list/BacklogView.tsx
++++ b/apps/web/src/islands/issue-list/BacklogView.tsx
+@@ -1,6 +1,7 @@
+ import { useState } from "preact/hooks";
+ import { formatIssueRef } from "../../lib/issue-ref";
+ import { issueUrl } from "../../utils/issue-url";
++import { projectColorForIssue, projectRefStyle } from "../../utils/project-color";
+ import { getBacklogIssues, type Issue, type SortKey, type TaskStatus } from "../board-utils";
+ import {
+ 	getStoryPoints,
+@@ -10,6 +11,7 @@ import {
+ 	spBadge,
+ 	statusBadge,
+ } from "./issue-render-helpers";
++import type { ProjectMeta } from "./types";
+ 
+ function applyBacklogOrder(issues: readonly Issue[], backlogOrder: string[]): readonly Issue[] {
+ 	if (backlogOrder.length === 0) return issues;
+@@ -78,6 +80,8 @@ function BacklogTableHead({
+ 
+ interface RowProps {
+ 	issue: Issue;
++	/** Projects for the ref tint — a row's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	statuses: TaskStatus[];
+ 	updatingId: string | null;
+ 	updatingPriorityId: string | null;
+@@ -93,6 +97,7 @@ interface RowProps {
+ 
+ function BacklogRow({
+ 	issue,
++	projects,
+ 	statuses,
+ 	updatingId,
+ 	updatingPriorityId,
+@@ -133,6 +138,7 @@ function BacklogRow({
+ 				<a
+ 					href={issueUrl(issue.project_key, issue.number, issue.title, issue.id)}
+ 					class="text-text-muted font-mono text-[0.8rem] no-underline hover:underline focus:underline"
++					style={projectRefStyle(projectColorForIssue(projects, issue.project_id ?? null))}
+ 				>
+ 					{formatIssueRef(issue.project_key, issue.number)}
+ 				</a>
+@@ -172,10 +178,13 @@ function BacklogRow({
+ 
+ function BacklogMobileCards({
+ 	issues,
++	projects,
+ 	updatingPriorityId,
+ 	changePriority,
+ }: {
+ 	issues: readonly Issue[];
++	/** Projects for the ref tint — a card's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	updatingPriorityId: string | null;
+ 	changePriority: (issueId: string, priority: string) => void;
+ }) {
+@@ -186,6 +195,7 @@ function BacklogMobileCards({
+ 					<a
+ 						href={issueUrl(issue.project_key, issue.number, issue.title, issue.id)}
+ 						class="inline-block font-mono text-[0.8rem] text-text-muted no-underline hover:underline focus:underline mb-1"
++						style={projectRefStyle(projectColorForIssue(projects, issue.project_id ?? null))}
+ 					>
+ 						{formatIssueRef(issue.project_key, issue.number)}
+ 					</a>
+@@ -211,6 +221,8 @@ function BacklogMobileCards({
+ 
+ interface BacklogViewProps {
+ 	issues: Issue[];
++	/** Projects for the ref tint — a row's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	statuses: TaskStatus[];
+ 	updatingId: string | null;
+ 	updatingPriorityId: string | null;
+@@ -223,6 +235,7 @@ interface BacklogViewProps {
+ 
+ export default function BacklogView({
+ 	issues,
++	projects,
+ 	statuses,
+ 	updatingId,
+ 	updatingPriorityId,
+@@ -290,6 +303,7 @@ export default function BacklogView({
+ 							<BacklogRow
+ 								key={issue.id}
+ 								issue={issue}
++								projects={projects}
+ 								statuses={statuses}
+ 								updatingId={updatingId}
+ 								updatingPriorityId={updatingPriorityId}
+@@ -309,6 +323,7 @@ export default function BacklogView({
+ 
+ 			<BacklogMobileCards
+ 				issues={orderedIssues}
++				projects={projects}
+ 				updatingPriorityId={updatingPriorityId}
+ 				changePriority={changePriority}
+ 			/>
+diff --git a/apps/web/src/islands/issue-list/BoardView.test.tsx b/apps/web/src/islands/issue-list/BoardView.test.tsx
+index 6361160..8b031f7 100644
+--- a/apps/web/src/islands/issue-list/BoardView.test.tsx
++++ b/apps/web/src/islands/issue-list/BoardView.test.tsx
+@@ -66,7 +66,14 @@ describe("BoardView — mobile viewport", () => {
+ 	it("blocks drag-and-drop status changes below 640px", () => {
+ 		const changeStatus = vi.fn();
+ 		setViewportWidth(MOBILE_WIDTH);
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={changeStatus} />);
++		render(
++			<BoardView
++				issues={[TODO_ISSUE]}
++				projects={[]}
++				statuses={STATUSES}
++				changeStatus={changeStatus}
++			/>
++		);
+ 
+ 		const dataTransfer = dragStartCard();
+ 		dropOnInProgress(dataTransfer);
+@@ -77,7 +84,14 @@ describe("BoardView — mobile viewport", () => {
+ 	it("allows drag-and-drop status changes at desktop widths", () => {
+ 		const changeStatus = vi.fn();
+ 		setViewportWidth(1024);
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={changeStatus} />);
++		render(
++			<BoardView
++				issues={[TODO_ISSUE]}
++				projects={[]}
++				statuses={STATUSES}
++				changeStatus={changeStatus}
++			/>
++		);
+ 
+ 		const dataTransfer = dragStartCard();
+ 		dropOnInProgress(dataTransfer);
+@@ -92,7 +106,14 @@ describe("BoardView — mobile viewport", () => {
+ 		// to isolate that guard.
+ 		const changeStatus = vi.fn();
+ 		setViewportWidth(1024);
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={changeStatus} />);
++		render(
++			<BoardView
++				issues={[TODO_ISSUE]}
++				projects={[]}
++				statuses={STATUSES}
++				changeStatus={changeStatus}
++			/>
++		);
+ 
+ 		const dataTransfer = dragStartCard();
+ 
+@@ -106,13 +127,27 @@ describe("BoardView — mobile viewport", () => {
+ describe("BoardView — mobile status menu (PROJ-416)", () => {
+ 	it("renders a tap-to-open status menu on each card", () => {
+ 		const changeStatus = vi.fn();
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={changeStatus} />);
++		render(
++			<BoardView
++				issues={[TODO_ISSUE]}
++				projects={[]}
++				statuses={STATUSES}
++				changeStatus={changeStatus}
++			/>
++		);
+ 		expect(screen.getByRole("combobox", { name: "Change status for issue PROJ-1" })).toBeTruthy();
+ 	});
+ 
+ 	it("changes status when a different option is chosen from the menu", () => {
+ 		const changeStatus = vi.fn();
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={changeStatus} />);
++		render(
++			<BoardView
++				issues={[TODO_ISSUE]}
++				projects={[]}
++				statuses={STATUSES}
++				changeStatus={changeStatus}
++			/>
++		);
+ 
+ 		fireEvent.click(screen.getByRole("combobox", { name: "Change status for issue PROJ-1" }));
+ 		fireEvent.click(screen.getByRole("option", { name: "In Progress" }));
+@@ -126,7 +161,14 @@ describe("BoardView — mobile status menu (PROJ-416)", () => {
+ 		// descendants in an <a>) and would risk taps on the menu also triggering
+ 		// navigation. The status menu must be a sibling of the <a>, not a child.
+ 		const changeStatus = vi.fn();
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={changeStatus} />);
++		render(
++			<BoardView
++				issues={[TODO_ISSUE]}
++				projects={[]}
++				statuses={STATUSES}
++				changeStatus={changeStatus}
++			/>
++		);
+ 
+ 		const link = screen.getByText("Move me").closest("a") as HTMLElement;
+ 		const trigger = screen.getByRole("combobox", { name: "Change status for issue PROJ-1" });
+@@ -141,13 +183,17 @@ describe("BoardView — fills the viewport (PROJ-1083)", () => {
+ 
+ 	it("sizes the column row to the viewport below it at desktop widths", () => {
+ 		setViewportWidth(1440);
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={() => {}} />);
++		render(
++			<BoardView issues={[TODO_ISSUE]} projects={[]} statuses={STATUSES} changeStatus={() => {}} />
++		);
+ 		expect(row().style.height).toContain("100dvh");
+ 	});
+ 
+ 	it("leaves the stacked mobile layout at its natural height", () => {
+ 		setViewportWidth(1440);
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={() => {}} />);
++		render(
++			<BoardView issues={[TODO_ISSUE]} projects={[]} statuses={STATUSES} changeStatus={() => {}} />
++		);
+ 		act(() => setViewportWidth(MOBILE_WIDTH));
+ 		expect(row().style.height).toBe("");
+ 	});
+@@ -162,6 +208,7 @@ describe("BoardView — backlog note", () => {
+ 		const onShowBacklog = vi.fn();
+ 		render(
+ 			<BoardView
++				projects={[]}
+ 				issues={[TODO_ISSUE, BACKLOG_ISSUE, { ...BACKLOG_ISSUE, id: "b2" }]}
+ 				statuses={STATUSES}
+ 				changeStatus={() => {}}
+@@ -176,7 +223,9 @@ describe("BoardView — backlog note", () => {
+ 	});
+ 
+ 	it("shows nothing when there are no backlog issues", () => {
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={() => {}} />);
++		render(
++			<BoardView issues={[TODO_ISSUE]} projects={[]} statuses={STATUSES} changeStatus={() => {}} />
++		);
+ 		expect(screen.queryByTestId("board-backlog-note")).toBeNull();
+ 	});
+ });
+@@ -198,7 +247,12 @@ describe("BoardView — In Review column", () => {
+ 		const changeStatus = vi.fn();
+ 		setViewportWidth(1024);
+ 		render(
+-			<BoardView issues={[TODO_ISSUE]} statuses={REVIEW_STATUSES} changeStatus={changeStatus} />
++			<BoardView
++				issues={[TODO_ISSUE]}
++				projects={[]}
++				statuses={REVIEW_STATUSES}
++				changeStatus={changeStatus}
++			/>
+ 		);
+ 
+ 		const dataTransfer = dragStartCard();
+@@ -213,6 +267,7 @@ describe("BoardView — Done column window (PROJ-1114)", () => {
+ 		const onShowDone = vi.fn();
+ 		render(
+ 			<BoardView
++				projects={[]}
+ 				issues={[TODO_ISSUE]}
+ 				statuses={STATUSES}
+ 				changeStatus={vi.fn()}
+@@ -227,9 +282,43 @@ describe("BoardView — Done column window (PROJ-1114)", () => {
+ 	});
+ 
+ 	it("shows the note without a link when no handler is given", () => {
+-		render(<BoardView issues={[TODO_ISSUE]} statuses={STATUSES} changeStatus={vi.fn()} />);
++		render(
++			<BoardView issues={[TODO_ISSUE]} projects={[]} statuses={STATUSES} changeStatus={vi.fn()} />
++		);
+ 
+ 		expect(screen.getByTestId("board-done-note").textContent).toContain("Last 14 days");
+ 		expect(screen.queryByRole("button", { name: "View all done" })).toBeNull();
+ 	});
+ });
++
++describe("BoardView — project colour", () => {
++	it("tints a card's ref with its project's colour", () => {
++		const projects = [
++			{ id: "p1", key: "PROJ", name: "Projektor", description: null, color: "#e5484d" },
++		];
++		render(
++			<BoardView
++				issues={[{ ...TODO_ISSUE, project_id: "p1" }]}
++				projects={projects}
++				statuses={STATUSES}
++				changeStatus={vi.fn()}
++			/>
++		);
++
++		expect(screen.getByText("PROJ-1").style.color).toBe("rgb(229, 72, 77)");
++	});
++
++	it("leaves a card's ref untinted when its project has no colour", () => {
++		const projects = [{ id: "p1", key: "PROJ", name: "Projektor", description: null, color: null }];
++		render(
++			<BoardView
++				issues={[{ ...TODO_ISSUE, project_id: "p1" }]}
++				projects={projects}
++				statuses={STATUSES}
++				changeStatus={vi.fn()}
++			/>
++		);
++
++		expect(screen.getByText("PROJ-1").style.color).toBe("");
++	});
++});
+diff --git a/apps/web/src/islands/issue-list/BoardView.tsx b/apps/web/src/islands/issue-list/BoardView.tsx
+index 7bd3fd8..bdf2278 100644
+--- a/apps/web/src/islands/issue-list/BoardView.tsx
++++ b/apps/web/src/islands/issue-list/BoardView.tsx
+@@ -1,5 +1,6 @@
+ import { useLayoutEffect, useRef, useState } from "preact/hooks";
+ import { issueUrl } from "../../utils/issue-url";
++import { projectColorForIssue, projectRefStyle } from "../../utils/project-color";
+ import {
+ 	assigneeInitials,
+ 	BOARD_COLUMNS,
+@@ -11,15 +12,19 @@ import {
+ 	type TaskStatus,
+ } from "../board-utils";
+ import { getStoryPoints, priorityBadge, StatusSelect, spBadge } from "./issue-render-helpers";
++import type { ProjectMeta } from "./types";
+ 
+ function BoardCard({
+ 	issue,
++	projects,
+ 	statuses,
+ 	dragIssueId,
+ 	setDragIssueId,
+ 	changeStatus,
+ }: {
+ 	issue: Issue;
++	/** Projects for the ref tint — a card's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	statuses: TaskStatus[];
+ 	dragIssueId: string | null;
+ 	setDragIssueId: (id: string | null) => void;
+@@ -49,7 +54,10 @@ function BoardCard({
+ 				}}
+ 				onDragEnd={() => setDragIssueId(null)}
+ 			>
+-				<div class="font-mono text-[0.72rem] text-text-muted mb-1">
++				<div
++					class="font-mono text-[0.72rem] text-text-muted mb-1"
++					style={projectRefStyle(projectColorForIssue(projects, issue.project_id ?? null))}
++				>
+ 					{issue.project_key ? `${issue.project_key}-${issue.number}` : `#${issue.number}`}
+ 				</div>
+ 				<div class="text-sm font-medium text-text-base leading-[1.35] mb-2">{issue.title}</div>
+@@ -115,12 +123,15 @@ function BacklogNote({ count, onShowBacklog }: { count: number; onShowBacklog?:
+ 
+ export default function BoardView({
+ 	issues,
++	projects,
+ 	statuses,
+ 	changeStatus,
+ 	onShowBacklog,
+ 	onShowDone,
+ }: {
+ 	issues: Issue[];
++	/** Projects for the ref tint — a card's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	statuses: TaskStatus[];
+ 	changeStatus: (issueId: string, statusId: string) => void;
+ 	onShowBacklog?: () => void;
+@@ -241,6 +252,7 @@ export default function BoardView({
+ 										<BoardCard
+ 											key={issue.id}
+ 											issue={issue}
++											projects={projects}
+ 											statuses={statuses}
+ 											dragIssueId={dragIssueId}
+ 											setDragIssueId={setDragIssueId}
+diff --git a/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx b/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx
+index afa7fad..2ac3928 100644
+--- a/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx
++++ b/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx
+@@ -9,7 +9,7 @@ import type { Issue, TaskStatus } from "../board-utils";
+ import CreateIssueModal, { defaultStatusLabel } from "./CreateIssueModal";
+ import { useCreateIssueModal } from "./useCreateIssueModal";
+ 
+-const PROJECTS = [{ id: "p1", key: "PROJ", name: "Projektor", description: null }];
++const PROJECTS = [{ id: "p1", key: "PROJ", name: "Projektor", description: null, color: null }];
+ 
+ function Harness() {
+ 	const [, setIssues] = useState<Issue[]>([]);
+@@ -44,7 +44,10 @@ describe("CreateIssueModal — Description caption (PROJ-566)", () => {
+ 	});
+ });
+ 
+-const TWO_PROJECTS = [...PROJECTS, { id: "p2", key: "OTHER", name: "Other", description: null }];
++const TWO_PROJECTS = [
++	...PROJECTS,
++	{ id: "p2", key: "OTHER", name: "Other", description: null, color: null },
++];
+ const TASK_TYPES = [{ id: "t1", key: "BUG", name: "Bug" }];
+ const STATUSES: TaskStatus[] = [
+ 	{ id: "s1", key: "todo", name: "To do", category: "todo", color: null },
+@@ -144,6 +147,65 @@ describe("CreateIssueModal — focus management", () => {
+ 	});
+ });
+ 
++const MEMBERS = [
++	{ id: "m1", name: "Lakkitha", email: "lakkitha@projektor.local" },
++	{ id: "m2", name: null, email: "someone@example.com" },
++];
++
++function AssigneeHarness({ members }: { members: typeof MEMBERS }) {
++	const [, setIssues] = useState<Issue[]>([]);
++	const modal = useCreateIssueModal({
++		filterProject: "",
++		projects: TWO_PROJECTS,
++		statuses: STATUSES,
++		taskTypes: TASK_TYPES,
++		setIssues,
++	});
++	const [assigneeId, setAssigneeId] = useState("");
++	useEffect(() => {
++		modal.openCreateModal();
++	}, []);
++	return (
++		<CreateIssueModal
++			{...modal}
++			projects={TWO_PROJECTS}
++			taskTypes={TASK_TYPES}
++			statuses={STATUSES}
++			createAssigneeId={assigneeId}
++			setCreateAssigneeId={setAssigneeId}
++			members={members}
++		/>
++	);
++}
++
++// Assignee at creation: the field shows only when the workspace has members,
++// offers Unassigned plus one option per member (name, or email when unnamed),
++// and follows the same caption rule as the other Select fields (PROJ-566).
++describe("CreateIssueModal — Assignee field", () => {
++	it("renders the Assignee label as a caption with no implicit control", () => {
++		render(<AssigneeHarness members={MEMBERS} />);
++		const label = screen.getByText("Assignee", { selector: "label" }) as HTMLLabelElement;
++		expect(label.control).toBeNull();
++	});
++
++	it("leaves the Select named by its own ariaLabel and lists the members", async () => {
++		render(<AssigneeHarness members={MEMBERS} />);
++		const select = screen.getByRole("combobox", { name: "Select assignee" });
++		expect(select).toBeTruthy();
++		fireEvent.click(select);
++		expect(await screen.findByRole("option", { name: "Unassigned" })).toBeTruthy();
++		expect(await screen.findByRole("option", { name: "Lakkitha" })).toBeTruthy();
++		// Nameless member falls back to email, same as IssueDetail's dropdown.
++		expect(await screen.findByRole("option", { name: "someone@example.com" })).toBeTruthy();
++	});
++
++	it("hides the field entirely when the workspace has no members", () => {
++		render(<AssigneeHarness members={[]} />);
++		expect(screen.queryByText("Assignee", { selector: "label" })).toBeNull();
++		expect(screen.queryByRole("combobox", { name: "Select assignee" })).toBeNull();
++	});
++});
++
+ describe("defaultStatusLabel", () => {
+ 	it("names the workspace's default status", () => {
+ 		expect(
+diff --git a/apps/web/src/islands/issue-list/CreateIssueModal.tsx b/apps/web/src/islands/issue-list/CreateIssueModal.tsx
+index 790e7d7..43c8797 100644
+--- a/apps/web/src/islands/issue-list/CreateIssueModal.tsx
++++ b/apps/web/src/islands/issue-list/CreateIssueModal.tsx
+@@ -2,6 +2,7 @@ import type { Dispatch, StateUpdater } from "preact/hooks";
+ import { useCallback, useRef } from "preact/hooks";
+ import { PRIORITY_OPTIONS } from "../../utils/issue-utils";
+ import type { TaskStatus } from "../board-utils";
++import type { Member } from "../issue-detail-helpers";
+ import MarkdownEditor from "../LazyMarkdownEditor";
+ import { Button } from "../ui/Button";
+ import { useModalFocus } from "../ui/Dialog";
+@@ -28,6 +29,9 @@ interface CreateIssueModalProps {
+ 	setCreateTypeId: Dispatch<StateUpdater<string>>;
+ 	createStatusId: string;
+ 	setCreateStatusId: Dispatch<StateUpdater<string>>;
++	createAssigneeId: string;
++	setCreateAssigneeId: Dispatch<StateUpdater<string>>;
++	members: Member[];
+ 	createError: string | null;
+ 	submittingCreate: boolean;
+ 	submitCreate: (e: Event) => void;
+@@ -52,6 +56,9 @@ function CreateIssueModalFields({
+ 	setCreateTypeId,
+ 	createStatusId,
+ 	setCreateStatusId,
++	createAssigneeId,
++	setCreateAssigneeId,
++	members,
+ 	projects,
+ 	taskTypes,
+ 	statuses,
+@@ -130,6 +137,22 @@ function CreateIssueModalFields({
+ 					/>
+ 				</div>
+ 			)}
++
++			{members.length > 0 && (
++				<div>
++					{/* biome-ignore lint/a11y/noLabelWithoutControl: Select uses ariaLabel for accessibility */}
++					<label class={FIELD_CAPTION_CLASS}>Assignee</label>
++					<Select
++						ariaLabel="Select assignee"
++						value={createAssigneeId}
++						onChange={setCreateAssigneeId}
++						options={[
++							{ value: "", label: "Unassigned" },
++							...members.map((m) => ({ value: m.id, label: m.name ?? m.email })),
++						]}
++					/>
++				</div>
++			)}
+ 		</div>
+ 	);
+ }
+diff --git a/apps/web/src/islands/issue-list/IssueListLayout.tsx b/apps/web/src/islands/issue-list/IssueListLayout.tsx
+index b7735c8..42a935c 100644
+--- a/apps/web/src/islands/issue-list/IssueListLayout.tsx
++++ b/apps/web/src/islands/issue-list/IssueListLayout.tsx
+@@ -141,6 +141,7 @@ function IssueListMain({
+ 				searchQuery={search.searchQuery}
+ 				view={view}
+ 				issues={filtered}
++				projects={data.projects}
+ 				statuses={data.statuses}
+ 				updatingId={data.updatingId}
+ 				updatingPriorityId={data.updatingPriorityId}
+@@ -176,6 +177,9 @@ function IssueListMain({
+ 					setCreateTypeId={createModal.setCreateTypeId}
+ 					createStatusId={createModal.createStatusId}
+ 					setCreateStatusId={createModal.setCreateStatusId}
++					createAssigneeId={createModal.createAssigneeId}
++					setCreateAssigneeId={createModal.setCreateAssigneeId}
++					members={createModal.members}
+ 					createError={createModal.createError}
+ 					submittingCreate={createModal.submittingCreate}
+ 					submitCreate={createModal.submitCreate}
+diff --git a/apps/web/src/islands/issue-list/ListSection.test.tsx b/apps/web/src/islands/issue-list/ListSection.test.tsx
+new file mode 100644
+index 0000000..a983d01
+--- /dev/null
++++ b/apps/web/src/islands/issue-list/ListSection.test.tsx
+@@ -0,0 +1,99 @@
++// ListSection — project colour tints the issue ref with the issue's project colour.
++import { render, screen } from "@testing-library/preact";
++import { describe, expect, it } from "vitest";
++import type { Issue, TaskStatus } from "../board-utils";
++import ListSection from "./ListSection";
++import type { ProjectMeta } from "./types";
++
++const STATUSES: TaskStatus[] = [
++	{ id: "st-todo", key: "todo", name: "Todo", category: "todo", color: null },
++];
++
++function makeIssue(overrides: Partial<Issue> = {}): Issue {
++	return {
++		id: "i1",
++		number: 1,
++		title: "Alpha issue",
++		priority: "high",
++		assignee_id: null,
++		assignee_name: null,
++		parent_id: null,
++		project_id: "p1",
++		project_key: "PROJ",
++		project_name: "Projektor",
++		type_key: null,
++		type_name: null,
++		status_id: "st-todo",
++		status_key: "todo",
++		status_name: "Todo",
++		status_category: "todo",
++		sprint_id: null,
++		updated_at: 1000,
++		created_at: 1000,
++		...overrides,
++	};
++}
++
++function renderList(issues: Issue[], projects: ProjectMeta[]) {
++	render(
++		<ListSection
++			issues={issues}
++			projects={projects}
++			statuses={STATUSES}
++			updatingId={null}
++			updatingPriorityId={null}
++			changeStatus={() => {}}
++			changePriority={() => {}}
++			sortBy="number"
++			sortDir="asc"
++			onSort={() => {}}
++			nextCursor={null}
++			loadingMore={false}
++			loadMore={() => {}}
++		/>
++	);
++}
++
++describe("ListSection — project colour", () => {
++	it("tints a row's ref with its project's colour", () => {
++		const projects: ProjectMeta[] = [
++			{ id: "p1", key: "PROJ", name: "Projektor", description: null, color: "#0090ff" },
++		];
++		renderList([makeIssue()], projects);
++
++		expect(screen.getByText("PROJ-1").style.color).toBe("rgb(0, 144, 255)");
++	});
++
++	it("leaves a row's ref untinted when its project has no colour", () => {
++		const projects: ProjectMeta[] = [
++			{ id: "p1", key: "PROJ", name: "Projektor", description: null, color: null },
++		];
++		renderList([makeIssue()], projects);
++
++		expect(screen.getByText("PROJ-1").style.color).toBe("");
++	});
++
++	it("tints each row with its own project's colour", () => {
++		const projects: ProjectMeta[] = [
++			{ id: "p1", key: "PROJ", name: "Projektor", description: null, color: "#e5484d" },
++			{ id: "p2", key: "OTHR", name: "Other", description: null, color: "#46a758" },
++		];
++		renderList(
++			[
++				makeIssue(),
++				makeIssue({
++					id: "i2",
++					number: 2,
++					title: "Beta issue",
++					project_id: "p2",
++					project_key: "OTHR",
++					project_name: "Other",
++				}),
++			],
++			projects
++		);
++
++		expect(screen.getByText("PROJ-1").style.color).toBe("rgb(229, 72, 77)");
++		expect(screen.getByText("OTHR-2").style.color).toBe("rgb(70, 167, 88)");
++	});
++});
+diff --git a/apps/web/src/islands/issue-list/ListSection.tsx b/apps/web/src/islands/issue-list/ListSection.tsx
+index 03e3f3b..50c3bbb 100644
+--- a/apps/web/src/islands/issue-list/ListSection.tsx
++++ b/apps/web/src/islands/issue-list/ListSection.tsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useRef } from "preact/hooks";
+ import { formatIssueRef } from "../../lib/issue-ref";
+ import { issueUrl } from "../../utils/issue-url";
++import { projectColorForIssue, projectRefStyle } from "../../utils/project-color";
+ import { useMediaQuery } from "../../utils/use-media-query";
+ import type { Issue, SortKey, TaskStatus } from "../board-utils";
+ import {
+@@ -11,10 +12,13 @@ import {
+ 	spBadge,
+ 	statusBadge,
+ } from "./issue-render-helpers";
++import type { ProjectMeta } from "./types";
+ 
+ interface ListSectionProps {
+ 	issues: Issue[];
+ 	statuses: TaskStatus[];
++	/** Projects for the ref tint — a row's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	updatingId: string | null;
+ 	updatingPriorityId: string | null;
+ 	changeStatus: (issueId: string, statusId: string) => void;
+@@ -30,6 +34,8 @@ interface ListSectionProps {
+ interface RowsProps {
+ 	issues: Issue[];
+ 	statuses: TaskStatus[];
++	/** Projects for the ref tint — a row's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	updatingId: string | null;
+ 	updatingPriorityId: string | null;
+ 	changeStatus: (issueId: string, statusId: string) => void;
+@@ -39,6 +45,7 @@ interface RowsProps {
+ function DesktopTable({
+ 	issues,
+ 	statuses,
++	projects,
+ 	updatingId,
+ 	updatingPriorityId,
+ 	changeStatus,
+@@ -99,6 +106,9 @@ function DesktopTable({
+ 									<a
+ 										href={issueUrl(issue.project_key, issue.number, issue.title, issue.id)}
+ 										class="text-text-muted font-mono text-[0.8rem] no-underline hover:underline focus:underline"
++										style={projectRefStyle(
++											projectColorForIssue(projects, issue.project_id ?? null)
++										)}
+ 									>
+ 										{formatIssueRef(issue.project_key, issue.number)}
+ 									</a>
+@@ -141,7 +151,7 @@ function DesktopTable({
+ 	);
+ }
+ 
+-function MobileCards({ issues, updatingPriorityId, changePriority }: RowsProps) {
++function MobileCards({ issues, projects, updatingPriorityId, changePriority }: RowsProps) {
+ 	return (
+ 		<div class="hidden max-sm:flex max-sm:flex-col max-sm:gap-3">
+ 			{issues.map((issue) => (
+@@ -150,7 +160,10 @@ function MobileCards({ issues, updatingPriorityId, changePriority }: RowsProps)
+ 						href={issueUrl(issue.project_key, issue.number, issue.title, issue.id)}
+ 						class="block no-underline mb-2 group"
+ 					>
+-						<span class="block font-mono text-[0.75rem] text-text-muted mb-0.5">
++						<span
++							class="block font-mono text-[0.75rem] text-text-muted mb-0.5"
++							style={projectRefStyle(projectColorForIssue(projects, issue.project_id ?? null))}
++						>
+ 							{formatIssueRef(issue.project_key, issue.number)}
+ 						</span>
+ 						<span class="block text-[0.95rem] leading-snug text-text-base font-medium group-hover:underline group-focus:underline">
+@@ -174,6 +187,7 @@ function MobileCards({ issues, updatingPriorityId, changePriority }: RowsProps)
+ export default function ListSection({
+ 	issues,
+ 	statuses,
++	projects,
+ 	updatingId,
+ 	updatingPriorityId,
+ 	changeStatus,
+@@ -215,6 +229,7 @@ export default function ListSection({
+ 				<DesktopTable
+ 					issues={issues}
+ 					statuses={statuses}
++					projects={projects}
+ 					updatingId={updatingId}
+ 					updatingPriorityId={updatingPriorityId}
+ 					changeStatus={changeStatus}
+@@ -229,6 +244,7 @@ export default function ListSection({
+ 				<MobileCards
+ 					issues={issues}
+ 					statuses={statuses}
++					projects={projects}
+ 					updatingId={updatingId}
+ 					updatingPriorityId={updatingPriorityId}
+ 					changeStatus={changeStatus}
+diff --git a/apps/web/src/islands/issue-list/MainContent.tsx b/apps/web/src/islands/issue-list/MainContent.tsx
+index 36f66c8..d6acc65 100644
+--- a/apps/web/src/islands/issue-list/MainContent.tsx
++++ b/apps/web/src/islands/issue-list/MainContent.tsx
+@@ -3,6 +3,7 @@ import BacklogView from "./BacklogView";
+ import BoardView from "./BoardView";
+ import ListSection from "./ListSection";
+ import SearchResultsSection from "./SearchResultsSection";
++import type { ProjectMeta } from "./types";
+ import type { ViewMode } from "./types-view";
+ import type { SearchResult } from "./useIssueSearch";
+ 
+@@ -13,6 +14,8 @@ interface MainContentProps {
+ 	searchQuery: string;
+ 	view: ViewMode;
+ 	issues: Issue[];
++	/** Projects for the ref tint — a row's ref takes its project's colour. */
++	projects: ProjectMeta[];
+ 	statuses: TaskStatus[];
+ 	updatingId: string | null;
+ 	updatingPriorityId: string | null;
+@@ -36,6 +39,7 @@ export default function MainContent({
+ 	searchQuery,
+ 	view,
+ 	issues,
++	projects,
+ 	statuses,
+ 	updatingId,
+ 	updatingPriorityId,
+@@ -63,6 +67,7 @@ export default function MainContent({
+ 		return (
+ 			<BoardView
+ 				issues={issues}
++				projects={projects}
+ 				statuses={statuses}
+ 				changeStatus={changeStatus}
+ 				onShowBacklog={onShowBacklog}
+@@ -74,6 +79,7 @@ export default function MainContent({
+ 		return (
+ 			<BacklogView
+ 				issues={issues}
++				projects={projects}
+ 				statuses={statuses}
+ 				updatingId={updatingId}
+ 				updatingPriorityId={updatingPriorityId}
+@@ -88,6 +94,7 @@ export default function MainContent({
+ 	return (
+ 		<ListSection
+ 			issues={issues}
++			projects={projects}
+ 			statuses={statuses}
+ 			updatingId={updatingId}
+ 			updatingPriorityId={updatingPriorityId}
+diff --git a/apps/web/src/islands/issue-list/derive.test.ts b/apps/web/src/islands/issue-list/derive.test.ts
+index dc49445..bb34bda 100644
+--- a/apps/web/src/islands/issue-list/derive.test.ts
++++ b/apps/web/src/islands/issue-list/derive.test.ts
+@@ -16,6 +16,7 @@ function makeProject(overrides: Partial<ProjectMeta> = {}): ProjectMeta {
+ 		key: "PROJ",
+ 		name: "Project",
+ 		description: "The main project",
++		color: null,
+ 		...overrides,
+ 	};
+ }
+diff --git a/apps/web/src/islands/issue-list/types.ts b/apps/web/src/islands/issue-list/types.ts
+index 07d114b..1ae946c 100644
+--- a/apps/web/src/islands/issue-list/types.ts
++++ b/apps/web/src/islands/issue-list/types.ts
+@@ -3,4 +3,6 @@ export interface ProjectMeta {
+ 	key: string;
+ 	name: string;
+ 	description: string | null;
++	/** Optional display colour (hex or named); null = no colour. */
++	color: string | null;
+ }
+diff --git a/apps/web/src/islands/issue-list/useCreateIssueModal.test.tsx b/apps/web/src/islands/issue-list/useCreateIssueModal.test.tsx
+index 45bf4f9..d735c8f 100644
+--- a/apps/web/src/islands/issue-list/useCreateIssueModal.test.tsx
++++ b/apps/web/src/islands/issue-list/useCreateIssueModal.test.tsx
+@@ -7,7 +7,7 @@ import type { Issue } from "../board-utils";
+ import CreateIssueModal from "./CreateIssueModal";
+ import { useCreateIssueModal } from "./useCreateIssueModal";
+ 
+-const PROJECTS = [{ id: "p1", key: "PROJ", name: "Projektor", description: null }];
++const PROJECTS = [{ id: "p1", key: "PROJ", name: "Projektor", description: null, color: null }];
+ 
+ function Harness() {
+ 	const [, setIssues] = useState<Issue[]>([]);
+@@ -54,3 +54,85 @@ describe("useCreateIssueModal — offline submit", () => {
+ 		expect(alert.textContent).not.toMatch(/you're offline/i);
+ 	});
+ });
++
++// Assignee at creation: the hook loads workspace members for the modal's
++// Assignee field and sends the chosen id as assigneeId on create; the
++// optimistic issue carries the member's name so the list shows it at once.
++const MEMBERS = [{ id: "m1", name: "Lakkitha", email: "lakkitha@projektor.local" }];
++
++function AssigneeSubmitHarness() {
++	const [issues, setIssues] = useState<Issue[]>([]);
++	const modal = useCreateIssueModal({
++		workspaceSlug: "projektor",
++		filterProject: "",
++		projects: PROJECTS,
++		statuses: [],
++		taskTypes: [],
++		setIssues,
++	});
++	useEffect(() => {
++		modal.openCreateModal();
++	}, []);
++	// Pick the assignee once the members load.
++	const members = modal.members;
++	useEffect(() => {
++		if (members.length > 0) modal.setCreateAssigneeId("m1");
++	}, [members]);
++	return (
++		<>
++			<CreateIssueModal {...modal} projects={PROJECTS} taskTypes={[]} statuses={[]} />
++			<ul>
++				{issues.map((i) => (
++					<li key={i.id}>
++						{i.title} — {i.assignee_name ?? "none"}
++					</li>
++				))}
++			</ul>
++		</>
++	);
++}
++
++describe("useCreateIssueModal — assignee at creation", () => {
++	it("loads members, sends assigneeId on create, and shows the assignee on the new issue", async () => {
++		const calls: Array<{ url: unknown; init: { body?: string } | undefined }> = [];
++		vi.stubGlobal(
++			"fetch",
++			vi.fn().mockImplementation((url: unknown, init?: { body?: string }) => {
++				calls.push({ url, init });
++				if (String(url).startsWith("/api/workspaces/")) {
++					return Promise.resolve({
++						ok: true,
++						status: 200,
++						json: async () => ({ members: MEMBERS }),
++					});
++				}
++				return Promise.resolve({
++					ok: true,
++					status: 201,
++					json: async () => ({ id: "i1", number: 7 }),
++				});
++			})
++		);
++
++		render(<AssigneeSubmitHarness />);
++		expect(await screen.findByRole("combobox", { name: "Select assignee" })).toBeTruthy();
++
++		fireEvent.input(screen.getByPlaceholderText("Issue title"), {
++			target: { value: "Fix the thing" },
++		});
++		fireEvent.click(screen.getByRole("button", { name: /create issue/i }));
++
++		await screen.findByText("Fix the thing — Lakkitha");
++		const post = calls.find((c) => String(c.url) === "/api/issues");
++		expect(post).toBeTruthy();
++		expect(JSON.parse(post?.init?.body ?? "{}")).toMatchObject({ assigneeId: "m1" });
++	});
++
++	it("hides the Assignee field when the members fetch fails", async () => {
++		vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("Failed to fetch")));
++
++		render(<AssigneeSubmitHarness />);
++		expect(await screen.findByPlaceholderText("Issue title")).toBeTruthy();
++		expect(screen.queryByRole("combobox", { name: "Select assignee" })).toBeNull();
++	});
++});
+diff --git a/apps/web/src/islands/issue-list/useCreateIssueModal.ts b/apps/web/src/islands/issue-list/useCreateIssueModal.ts
+index 904ab25..5c5d673 100644
+--- a/apps/web/src/islands/issue-list/useCreateIssueModal.ts
++++ b/apps/web/src/islands/issue-list/useCreateIssueModal.ts
+@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
+ import { ApiOfflineError, apiFetch } from "../../utils/api-client";
+ import type { Issue, TaskStatus } from "../board-utils";
+ import { buildCreateIssuePayload, buildOptimisticIssue } from "../IssueList-helpers";
++import type { Member } from "../issue-detail-helpers";
+ import type { ProjectMeta } from "./types";
+ 
+ interface Params {
+@@ -30,9 +31,28 @@ export function useCreateIssueModal({
+ 	const [createStatusId, setCreateStatusId] = useState("");
+ 	const [createProjectId, setCreateProjectId] = useState("");
+ 	const [createTypeId, setCreateTypeId] = useState("");
++	const [createAssigneeId, setCreateAssigneeId] = useState("");
++	const [members, setMembers] = useState<Member[]>([]);
+ 	const [submittingCreate, setSubmittingCreate] = useState(false);
+ 	const [createError, setCreateError] = useState<string | null>(null);
+ 
++	// Workspace members feed the Assignee field — same source as IssueDetail's
++	// assignee dropdown (GET /api/workspaces/:slug). No slug, no fetch; a failed
++	// fetch leaves the list empty and the field hidden, never an error.
++	useEffect(() => {
++		if (!workspaceSlug) return;
++		(async () => {
++			try {
++				const data = await apiFetch<{ members: Member[] }>(`/api/workspaces/${workspaceSlug}`, {
++					workspaceSlug,
++				});
++				if (Array.isArray(data?.members)) setMembers(data.members);
++			} catch {
++				// non-fatal — the Assignee field simply stays hidden
++			}
++		})();
++	}, [workspaceSlug]);
++
+ 	// Escape closes the create modal
+ 	useEffect(() => {
+ 		if (!showCreateModal) return;
+@@ -53,6 +73,7 @@ export function useCreateIssueModal({
+ 		setCreatePriority("medium");
+ 		setCreateStatusId("");
+ 		setCreateTypeId("");
++		setCreateAssigneeId("");
+ 		setCreateError(null);
+ 		setShowCreateModal(true);
+ 	}
+@@ -69,6 +90,7 @@ export function useCreateIssueModal({
+ 			createPriority,
+ 			createStatusId,
+ 			createTypeId,
++			createAssigneeId,
+ 		};
+ 		try {
+ 			const created = await apiFetch<{ id: string; number: number }>("/api/issues", {
+@@ -81,6 +103,7 @@ export function useCreateIssueModal({
+ 				projects,
+ 				statuses,
+ 				taskTypes,
++				members,
+ 			});
+ 			setIssues((prev) => [newIssue, ...prev]);
+ 			setShowCreateModal(false);
+@@ -110,6 +133,9 @@ export function useCreateIssueModal({
+ 		setCreateProjectId,
+ 		createTypeId,
+ 		setCreateTypeId,
++		createAssigneeId,
++		setCreateAssigneeId,
++		members,
+ 		submittingCreate,
+ 		createError,
+ 		openCreateModal,
+diff --git a/apps/web/src/layouts/Base.astro b/apps/web/src/layouts/Base.astro
+index 926d7c3..99dd8a0 100644
+--- a/apps/web/src/layouts/Base.astro
++++ b/apps/web/src/layouts/Base.astro
+@@ -26,6 +26,7 @@ const isActive = (href: string): boolean =>
+ type NavIcon = 'projects' | 'my-issues' | 'groups' | 'tokens';
+ const navItems: Array<{ href: string; label: string; icon: NavIcon; glossaryId?: GlossaryTermId }> = [
+   { href: '/', label: 'Projects', icon: 'projects' },
++  { href: '/issues', label: 'All Projects', icon: 'projects' },
+   { href: '/my-issues', label: 'My Issues', icon: 'my-issues' },
+   { href: '/settings/groups', label: 'Groups', icon: 'groups', glossaryId: 'groups' },
+   { href: '/settings/tokens', label: 'Connect Agent', icon: 'tokens', glossaryId: 'tokens' },
+diff --git a/apps/web/src/lib/project-context.ts b/apps/web/src/lib/project-context.ts
+index 26a2de3..fb44055 100644
+--- a/apps/web/src/lib/project-context.ts
++++ b/apps/web/src/lib/project-context.ts
+@@ -11,6 +11,8 @@ export interface ProjectSummary extends ProjectIdCandidate {
+ 	key: string;
+ 	name: string;
+ 	slug: string | null;
++	/** Optional display colour (hex or named); null = no colour. */
++	color: string | null;
+ }
+ 
+ export const currentProject = signal<ProjectSummary | null>(null);
+diff --git a/apps/web/src/utils/project-color.test.ts b/apps/web/src/utils/project-color.test.ts
+new file mode 100644
+index 0000000..55fbbe2
+--- /dev/null
++++ b/apps/web/src/utils/project-color.test.ts
+@@ -0,0 +1,59 @@
++import { describe, expect, it } from "vitest";
++import {
++	isProjectColor,
++	PROJECT_COLORS,
++	projectBadgeStyle,
++	projectColorForIssue,
++	projectRefStyle,
++} from "./project-color";
++
++describe("project-color", () => {
++	it("offers a palette of distinct hex colours", () => {
++		expect(PROJECT_COLORS.length).toBeGreaterThanOrEqual(6);
++		const values = PROJECT_COLORS.map((c) => c.value);
++		expect(new Set(values).size).toBe(values.length);
++		for (const value of values) expect(isProjectColor(value)).toBe(true);
++	});
++
++	it("badge style tints border and background for a hex colour", () => {
++		expect(projectBadgeStyle("#0090ff")).toEqual({
++			borderColor: "#0090ff",
++			backgroundColor: "#0090ff1f",
++		});
++	});
++
++	it("badge style expands a 3-digit hex before tinting", () => {
++		expect(projectBadgeStyle("#09f")).toEqual({
++			borderColor: "#0099ff",
++			backgroundColor: "#0099ff1f",
++		});
++	});
++
++	it("badge and ref styles are undefined without a colour", () => {
++		expect(projectBadgeStyle(null)).toBeUndefined();
++		expect(projectBadgeStyle(undefined)).toBeUndefined();
++		expect(projectRefStyle(null)).toBeUndefined();
++		expect(projectRefStyle(undefined)).toBeUndefined();
++	});
++
++	it("non-hex colours render untinted", () => {
++		expect(projectBadgeStyle("red")).toBeUndefined();
++		expect(projectRefStyle("red")).toBeUndefined();
++		expect(projectBadgeStyle("#zzzzzz")).toBeUndefined();
++	});
++
++	it("ref style tints the text with the project colour", () => {
++		expect(projectRefStyle("#e5484d")).toEqual({ color: "#e5484d" });
++	});
++
++	it("projectColorForIssue looks the colour up by project id", () => {
++		const projects = [
++			{ id: "p1", color: "#e5484d" },
++			{ id: "p2", color: null },
++		];
++		expect(projectColorForIssue(projects, "p1")).toBe("#e5484d");
++		expect(projectColorForIssue(projects, "p2")).toBeNull();
++		expect(projectColorForIssue(projects, "p3")).toBeNull();
++		expect(projectColorForIssue(projects, null)).toBeNull();
++	});
++});
+diff --git a/apps/web/src/utils/project-color.ts b/apps/web/src/utils/project-color.ts
+new file mode 100644
+index 0000000..4079fbb
+--- /dev/null
++++ b/apps/web/src/utils/project-color.ts
+@@ -0,0 +1,54 @@
++import type { JSX } from "preact";
++
++/**
++ * Preset palette for project colours — distinct hues readable on light and dark
++ * backgrounds. Projects store any string (max 50 chars), but only hex values
++ * are tinted; anything else renders untinted.
++ */
++export const PROJECT_COLORS: Array<{ name: string; value: string }> = [
++	{ name: "Red", value: "#e5484d" },
++	{ name: "Orange", value: "#f76b15" },
++	{ name: "Amber", value: "#ffb224" },
++	{ name: "Green", value: "#46a758" },
++	{ name: "Teal", value: "#12a594" },
++	{ name: "Blue", value: "#0090ff" },
++	{ name: "Purple", value: "#8e4ec6" },
++	{ name: "Pink", value: "#d6409f" },
++];
++
++const HEX_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
++
++/** True only for a #rgb / #rrggbb value — the only values tinting understands. */
++export function isProjectColor(value: string | null | undefined): value is string {
++	return typeof value === "string" && HEX_RE.test(value);
++}
++
++/** Expand #rgb to #rrggbb so an alpha suffix can be appended safely. */
++function normalizeHex(value: string): string {
++	if (value.length === 4) {
++		return `#${value[1]}${value[1]}${value[2]}${value[2]}${value[3]}${value[3]}`;
++	}
++	return value;
++}
++
++/** Tint for the project key badge: coloured border + soft background. */
++export function projectBadgeStyle(color: string | null | undefined): JSX.CSSProperties | undefined {
++	if (!isProjectColor(color)) return undefined;
++	const hex = normalizeHex(color);
++	return { borderColor: hex, backgroundColor: `${hex}1f` };
++}
++
++/** Tint for an issue ref (mono text): the project colour as the text colour. */
++export function projectRefStyle(color: string | null | undefined): JSX.CSSProperties | undefined {
++	if (!isProjectColor(color)) return undefined;
++	return { color };
++}
++
++/** Look a project's colour up from the loaded project list, by issue project id. */
++export function projectColorForIssue(
++	projects: ReadonlyArray<{ id: string; color?: string | null }>,
++	projectId: string | null
++): string | null {
++	if (!projectId) return null;
++	return projects.find((p) => p.id === projectId)?.color ?? null;
++}
+diff --git a/packages/db/migrations/0083_project_color.sql b/packages/db/migrations/0083_project_color.sql
+new file mode 100644
+index 0000000..c795fe1
+--- /dev/null
++++ b/packages/db/migrations/0083_project_color.sql
+@@ -0,0 +1,4 @@
++-- Optional display colour for a project (hex or named, e.g. "#e5484d"), picked
++-- in the project edit UI and used to tint the project key badge and issue refs.
++-- NULL = no colour, the badge renders as before.
++ALTER TABLE projects ADD COLUMN color TEXT;
+diff --git a/packages/db/src/schema/issues.ts b/packages/db/src/schema/issues.ts
+index d52a8d1..4d1ac0e 100644
+--- a/packages/db/src/schema/issues.ts
++++ b/packages/db/src/schema/issues.ts
+@@ -15,6 +15,9 @@ export const projects = sqliteTable(
+ 		updatedAt: integer("updated_at").notNull(),
+ 		// Per-project agent WIP cap (PROJ-253). NULL = use the workspace default.
+ 		agentWipLimit: integer("agent_wip_limit"),
++		// Optional display colour (hex or named), picked in the project edit UI.
++		// NULL = no colour, the key badge renders as before.
++		color: text("color"),
+ 		// PROJ-962: close an epic automatically when its last child is done/cancelled
+ 		// (false = update_issue only returns a parentReadyToClose hint).
+ 		epicAutoClose: integer("epic_auto_close", { mode: "boolean" }).notNull().default(false),

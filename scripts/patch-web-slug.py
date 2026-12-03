@@ -42,6 +42,8 @@ def main() -> int:
         return 1
     props_patched = 0
     scripts_patched = 0
+    props_baked = 0
+    scripts_baked = 0
     for html_file in sorted(WEB_DIR.rglob("*.html")):
         text = html_file.read_text(encoding="utf-8")
         updated = text
@@ -53,16 +55,23 @@ def main() -> int:
         if n_scripts:
             updated = updated.replace(SCRIPT_OLD, SCRIPT_NEW)
             scripts_patched += n_scripts
+        # A from-source build (bundle/) bakes the slug in at build time via
+        # PUBLIC_WORKSPACE_SLUG, so there is nothing to patch — count the
+        # already-baked occurrences (in the pre-patch text) and pass as a
+        # no-op instead of failing.
+        props_baked += text.count(PROP_NEW)
+        scripts_baked += text.count(SCRIPT_NEW)
         if updated != text:
             html_file.write_text(updated, encoding="utf-8")
             print(f"patched {html_file.relative_to(WEB_DIR)}: "
                   f"{n_props} prop(s), {n_scripts} script(s)")
     total = props_patched + scripts_patched
     print(f"workspace slug {SLUG!r}: {props_patched} island prop(s), "
-          f"{scripts_patched} prefetch script(s) patched")
-    if total == 0:
-        print("ERROR: nothing patched — upstream bundle format may have "
-              "changed; refusing to deploy unpatched", file=sys.stderr)
+          f"{scripts_patched} prefetch script(s) patched; "
+          f"{props_baked} prop(s), {scripts_baked} script(s) already baked")
+    if total == 0 and (props_baked == 0 and scripts_baked == 0):
+        print("ERROR: nothing patched and no baked slug found — upstream bundle "
+              "format may have changed; refusing to deploy unpatched", file=sys.stderr)
         return 1
     return 0
 

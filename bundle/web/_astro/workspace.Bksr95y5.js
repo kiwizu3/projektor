@@ -1,0 +1,1 @@
+function e(e){if(e)return e;if(typeof location>`u`)return``;let t=location.hostname;return t===`localhost`||/^[\d.]+$/.test(t)||t.split(`.`).length<2?``:t.split(`.`)[0]}export{e as t};

@@ -1,0 +1,1 @@
+import{t as e}from"./jsxRuntime.module.wMPsR0Yw.js";function t({class:t,style:n,children:r}){return e(`span`,{class:t?`badge ${t}`:`badge`,style:n,children:r})}export{t};
