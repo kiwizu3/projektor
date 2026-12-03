@@ -1,0 +1,13 @@
+{
+  "name": "projektor",
+  "private": true,
+  "description": "Config-only deploy of projektor from a release artifact",
+  "scripts": {
+    "deploy": "bash ./cf-deploy.sh"
+  },
+  "devDependencies": {
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.9.1",
+    "wrangler": "^4.103.0"
+  }
+}

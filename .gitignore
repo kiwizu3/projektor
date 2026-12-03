@@ -1,0 +1,7 @@
+node_modules/
+vendor/
+.wrangler/
+
+# YOUR real config with resource IDs — never commit it.
+wrangler.toml
+.dev.vars
