@@ -71,7 +71,21 @@
 		// in (through Cloudflare Access) becomes the workspace owner.
 		"ADMIN_EMAILS": "kiwiyaaa@gmail.com",
 		"DEFAULT_WORKSPACE_SLUG": "projektor",
-		"DEFAULT_WORKSPACE_NAME": "Projektor"
+		"DEFAULT_WORKSPACE_NAME": "Projektor",
+		// IMPORTANT: every variable the Worker needs must be declared here.
+		// A wrangler deploy replaces the Worker's whole variable set with this
+		// file, so anything set only in the dashboard is silently wiped on the
+		// next deploy. That is what broke login in Dec 2026: versions 7-8 lost
+		// CF_ACCESS_* and WORKSPACE_SUBDOMAIN_ROUTING (they had been dashboard-only),
+		// so the Worker could no longer validate Access sessions and every API
+		// call 401'd with "session expired".
+		// Access app "projektor" AUD tag + team domain (not secrets — the AUD tag
+		// is public, embedded in every Access JWT).
+		"CF_ACCESS_AUDIENCE": "165342e2eee1302d7a4d2b4bd6aa7b84a03f02052d48a314001fdbf350e0a7d4",
+		"CF_ACCESS_TEAM_DOMAIN": "weathered-cherry-10b0.cloudflareaccess.com",
+		// Lets the Worker resolve the workspace from the *.workers.dev subdomain,
+		// so API calls work even when the web build sends no X-Workspace-Slug.
+		"WORKSPACE_SUBDOMAIN_ROUTING": "true"
 		// Invite-only by default: only ADMIN_EMAILS become owners; everyone else that
 		// Cloudflare Access admits must be invited. To auto-join admitted users, add
 		// AUTO_JOIN_ROLE = "viewer" (or member/admin).
