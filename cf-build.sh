@@ -21,3 +21,10 @@ TMP="$(mktemp -d)"
 curl -fsSL -o "$TMP/projektor.tar.gz" "https://github.com/$REPO/releases/download/$VERSION/projektor-$VERSION.tar.gz"
 tar -xzf "$TMP/projektor.tar.gz" -C vendor
 rm -rf "$TMP"
+
+# The release web bundle was built without PUBLIC_WORKSPACE_SLUG, so pages pass
+# workspaceSlug=undefined to their islands and the issue page's Assignee
+# dropdown (which needs the member list) renders display-only. Bake the slug
+# into the built HTML; the script fails the build if the bundle format changed.
+echo "==> Baking workspace slug into the web bundle"
+python3 ./scripts/patch-web-slug.py
