@@ -1,3 +1,99 @@
+diff --git a/README.md b/README.md
+index 91c1d4f..3552055 100644
+--- a/README.md
++++ b/README.md
+@@ -16,7 +16,7 @@
+ 
+ The place where a fleet of AI agents and the people steering them plan, claim, coordinate
+ and record work. It is an issue tracker and wiki with everything exposed over MCP
+-(<!-- gen-mcp-stats:start -->126 tools across 24 domains<!-- gen-mcp-stats:end -->), so
++(<!-- gen-mcp-stats:start -->127 tools across 25 domains<!-- gen-mcp-stats:end -->), so
+ the agent files, moves and documents the work itself. It runs as one Cloudflare Worker
+ (Hono, D1, KV, R2) in your own account: no servers, no containers, and reachable from any
+ machine an agent runs on.
+diff --git a/apps/api/src/index.ts b/apps/api/src/index.ts
+index af84642..972e313 100644
+--- a/apps/api/src/index.ts
++++ b/apps/api/src/index.ts
+@@ -47,6 +47,7 @@ import { playbooksRouter } from "./routes/playbooks";
+ import { projectActivityRouter } from "./routes/project-activity";
+ import { projectsRouter, workspaceProjectsRouter } from "./routes/projects";
+ import { realtimeRouter } from "./routes/realtime";
++import { resourceLimitsRouter } from "./routes/resource-limits";
+ import { shareIssuesRouter, sharePublicRouter } from "./routes/share";
+ import { sprintsRouter } from "./routes/sprints";
+ import { taskStatusesRouter } from "./routes/task-statuses";
+@@ -285,6 +286,7 @@ app.use("/api/file-claims/*", authMiddleware, workspaceMiddleware);
+ app.use("/api/issue-leases/*", authMiddleware, workspaceMiddleware);
+ app.use("/api/tool-usage", authMiddleware, workspaceMiddleware);
+ app.use("/api/tool-usage/*", authMiddleware, workspaceMiddleware);
++app.use("/api/admin/*", authMiddleware, workspaceMiddleware);
+ app.use("/api/agent-messages/*", authMiddleware, workspaceMiddleware);
+ app.use("/api/feedback-sources/*", authMiddleware, workspaceMiddleware);
+ // No workspaceMiddleware: the workflow spec is global, not workspace-scoped.
+@@ -343,6 +345,7 @@ app.route("/api/issue-leases", issueLeasesRouter);
+ app.route("/api/agent-messages", agentMessagesRouter);
+ app.route("/api/workflow", workflowRouter);
+ app.route("/api/playbooks", playbooksRouter);
++app.route("/api/admin", resourceLimitsRouter);
+ app.route("/api", realtimeRouter);
+ 
+ // PROJ-487 fix-up: /wiki is a static asset (wiki/index.html) that Cloudflare serves
+diff --git a/apps/api/src/mcp/catalog.ts b/apps/api/src/mcp/catalog.ts
+index 72d90ea..7f9e715 100644
+--- a/apps/api/src/mcp/catalog.ts
++++ b/apps/api/src/mcp/catalog.ts
+@@ -16,6 +16,7 @@ import { linkPreviewsTools } from "./link-previews";
+ import { playbooksTools } from "./playbooks";
+ import { projectActivityTools } from "./project-activity";
+ import { projectsTools } from "./projects";
++import { resourceLimitsTools } from "./resource-limits";
+ import { sprintsTools } from "./sprints";
+ import { taskStatusesTools } from "./task-statuses";
+ import { taskTypesTools } from "./task-types";
+@@ -103,6 +104,12 @@ export const TOOL_DOMAINS: ToolDomain[] = [
+ 		tools: codeHeatmapTools,
+ 	},
+ 	{ domain: "tool-usage", title: "Tool usage", group: "Project data", tools: toolUsageTools },
++	{
++		domain: "resource-limits",
++		title: "Resource limits",
++		group: "Project data",
++		tools: resourceLimitsTools,
++	},
+ ];
+ 
+ /** Total number of MCP tools across all domains. */
+diff --git a/apps/api/src/mcp/resource-limits.ts b/apps/api/src/mcp/resource-limits.ts
+new file mode 100644
+index 0000000..766e916
+--- /dev/null
++++ b/apps/api/src/mcp/resource-limits.ts
+@@ -0,0 +1,4 @@
++import { toMcpTool } from "../operations/define";
++import { resourceLimitsOperations } from "../operations/resource-limits";
++
++export const resourceLimitsTools = resourceLimitsOperations.map(toMcpTool);
+diff --git a/apps/api/src/openapi.ts b/apps/api/src/openapi.ts
+index 7092def..d1181bd 100644
+--- a/apps/api/src/openapi.ts
++++ b/apps/api/src/openapi.ts
+@@ -17,6 +17,7 @@ import { linkPreviewOperations } from "./operations/link-previews";
+ import { playbookOperations } from "./operations/playbooks";
+ import { projectActivityOperations } from "./operations/project-activity";
+ import { projectOperations } from "./operations/projects";
++import { resourceLimitsOperations } from "./operations/resource-limits";
+ import { sprintOperations } from "./operations/sprints";
+ import { taskStatusOperations } from "./operations/task-statuses";
+ import { taskTypeOperations } from "./operations/task-types";
+@@ -43,6 +44,7 @@ export const ALL_OPERATIONS: readonly Operation[] = [
+ 	...playbookOperations,
+ 	...projectActivityOperations,
+ 	...projectOperations,
++	...resourceLimitsOperations,
+ 	...sprintOperations,
+ 	...taskStatusOperations,
+ 	...taskTypeOperations,
 diff --git a/apps/api/src/operations/projects.ts b/apps/api/src/operations/projects.ts
 index dba9a90..cb6c77f 100644
 --- a/apps/api/src/operations/projects.ts
@@ -11,6 +107,85 @@ index dba9a90..cb6c77f 100644
  			"epicAutoClose: true closes an epic automatically when its last child is done/cancelled; false (default) makes update_issue/finish_work return parentReadyToClose:{ref} instead.",
  		input: UpdateProjectSchema.extend({ id: z.string().meta({ description: "Project ID" }) }),
  		run: (ctx, { id, ...fields }) => updateProject(ctx, id, fields),
+diff --git a/apps/api/src/operations/resource-limits.ts b/apps/api/src/operations/resource-limits.ts
+new file mode 100644
+index 0000000..258db1a
+--- /dev/null
++++ b/apps/api/src/operations/resource-limits.ts
+@@ -0,0 +1,23 @@
++import { GetResourceLimitsSchema } from "../schemas/resource-limits";
++import { getResourceLimits } from "../services/resource-limits";
++import { defineOperation } from "./define";
++
++const base = {
++	domain: "resource-limits",
++	keywords: ["cloudflare", "limits", "usage", "quota", "free plan", "d1", "kv", "r2"],
++};
++
++export const resourceLimitsOperations = [
++	defineOperation({
++		...base,
++		id: "get_resource_limits",
++		method: "GET",
++		path: "/api/admin/resource-limits",
++		tier: "read",
++		minRole: "admin",
++		summary:
++			"Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1, KV, R2, Durable Objects, Access)",
++		input: GetResourceLimitsSchema,
++		run: (ctx) => getResourceLimits(ctx),
++	}),
++];
+diff --git a/apps/api/src/routes/mcp.ts b/apps/api/src/routes/mcp.ts
+index 2cdd273..7a3ce34 100644
+--- a/apps/api/src/routes/mcp.ts
++++ b/apps/api/src/routes/mcp.ts
+@@ -24,6 +24,7 @@ import { playbooksTools } from "../mcp/playbooks";
+ import { projectActivityTools } from "../mcp/project-activity";
+ import { projectsTools } from "../mcp/projects";
+ import { getPrompt, listPrompts } from "../mcp/prompts";
++import { resourceLimitsTools } from "../mcp/resource-limits";
+ import { sprintsTools } from "../mcp/sprints";
+ import { taskStatusesTools } from "../mcp/task-statuses";
+ import { taskTypesTools } from "../mcp/task-types";
+@@ -406,6 +407,7 @@ export const coreMCPTools: MCPTool[] = [
+ 	...flowMetricsTools,
+ 	...codeHeatmapTools,
+ 	...toolUsageTools,
++	...resourceLimitsTools,
+ ];
+ 
+ function jsonRpcResult(id: unknown, result: unknown) {
+diff --git a/apps/api/src/routes/resource-limits.ts b/apps/api/src/routes/resource-limits.ts
+new file mode 100644
+index 0000000..4b4dc8a
+--- /dev/null
++++ b/apps/api/src/routes/resource-limits.ts
+@@ -0,0 +1,4 @@
++import { operationsRouter } from "../operations/define";
++import { resourceLimitsOperations } from "../operations/resource-limits";
++
++export const resourceLimitsRouter = operationsRouter("/api/admin", resourceLimitsOperations);
+diff --git a/apps/api/src/schemas/issues.ts b/apps/api/src/schemas/issues.ts
+index 0ba6eef..597a914 100644
+--- a/apps/api/src/schemas/issues.ts
++++ b/apps/api/src/schemas/issues.ts
+@@ -61,6 +61,7 @@ export const CreateIssueSchema = z
+ 		statusId: TaxonomyIdSchema.nullable().optional(),
+ 		priority: PriorityEnum.optional(),
+ 		assigneeId: z.string().uuid().optional(),
++		sprintId: z.string().uuid().optional(),
+ 		type: z.string().min(1).optional(),
+ 		labels: z.array(z.string().max(50)).max(20).optional(),
+ 		parentId: z.string().nullable().optional(),
+@@ -104,6 +105,7 @@ export const UpdateIssueSchema = z
+ 		statusId: TaxonomyIdSchema.nullable().optional(),
+ 		priority: PriorityEnum.optional(),
+ 		assigneeId: z.string().uuid().nullable().optional(),
++		sprintId: z.string().uuid().nullable().optional(),
+ 		labels: z.array(z.string().max(50)).max(20).optional(),
+ 		parentId: z.string().nullable().optional(),
+ 		typeId: TaxonomyIdSchema.nullable().optional(),
 diff --git a/apps/api/src/schemas/projects.ts b/apps/api/src/schemas/projects.ts
 index 0d99797..d8b38cb 100644
 --- a/apps/api/src/schemas/projects.ts
@@ -38,6 +213,128 @@ index 0d99797..d8b38cb 100644
  	// PROJ-962: close an epic automatically when its last child is done/cancelled.
  	epicAutoClose: z.boolean().optional().meta({
  		description:
+diff --git a/apps/api/src/schemas/resource-limits.ts b/apps/api/src/schemas/resource-limits.ts
+new file mode 100644
+index 0000000..5bfc0a2
+--- /dev/null
++++ b/apps/api/src/schemas/resource-limits.ts
+@@ -0,0 +1,5 @@
++import { z } from "zod";
++
++// No input: the endpoint reports the current deployment's resource usage and
++// the Free-plan limits for those resources.
++export const GetResourceLimitsSchema = z.object({});
+diff --git a/apps/api/src/services/issues.ts b/apps/api/src/services/issues.ts
+index e9c9230..3f0f861 100644
+--- a/apps/api/src/services/issues.ts
++++ b/apps/api/src/services/issues.ts
+@@ -81,6 +81,27 @@ function toD1Statement(
+ // biome-ignore lint/suspicious/noExplicitAny: Drizzle SQL condition array; typed condition union is unwieldy
+ type Condition = any;
+ 
++// Validates a candidate sprintId: the sprint must exist in this workspace and
++// belong to the issue's project — a sprint from another project (or another
++// workspace) is a client error, not a silent cross-project assignment.
++async function validateSprintForProject(
++	ctx: ServiceCtx,
++	sprintId: string,
++	projectId: string
++): Promise<void> {
++	const sprint = await drizzle(ctx.db, { schema })
++		.select({ projectId: schema.sprints.projectId })
++		.from(schema.sprints)
++		.where(and(eq(schema.sprints.id, sprintId), eq(schema.sprints.workspaceId, ctx.workspaceId)))
++		.get();
++	if (!sprint || sprint.projectId !== projectId) {
++		throw new ValidationError({
++			formErrors: [],
++			fieldErrors: { sprintId: ["Sprint not found in this project"] },
++		});
++	}
++}
++
+ // Validates a candidate parentId: checks workspace scope, cycle prevention, and depth cap (max 5).
+ // Pass issueId=null on create (no cycle possible yet); pass the existing issue's id on update.
+ async function validateParent(
+@@ -994,6 +1015,7 @@ function buildInsertIssueStatement(
+ 		resolvedStatusCategory: string | null;
+ 		priority: CreateIssueData["priority"];
+ 		assigneeId: string | null;
++		sprintId: string | null;
+ 		labels: string[];
+ 		parentId: string | null;
+ 		resolvedTypeId: string | null;
+@@ -1010,11 +1032,11 @@ function buildInsertIssueStatement(
+ 		.prepare(
+ 			`INSERT INTO issues
+ 			   (id, workspace_id, project_id, number, title, body, status, status_id,
+-			    status_category, priority, assignee_id, labels, parent_id, type_id,
++			    status_category, priority, assignee_id, sprint_id, labels, parent_id, type_id,
+ 			    created_by_id, author_kind, created_at, updated_at, dor_ready, dor_missing, ready_at)
+ 			 VALUES
+ 			   (?, ?, ?, (SELECT COALESCE(MAX(number), 0) + 1 FROM issues WHERE project_id = ?),
+-			    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
++			    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ 			 RETURNING number`
+ 		)
+ 		.bind(
+@@ -1029,6 +1051,7 @@ function buildInsertIssueStatement(
+ 			params.resolvedStatusCategory ?? "",
+ 			params.priority ?? "none",
+ 			params.assigneeId ?? null,
++			params.sprintId ?? null,
+ 			JSON.stringify(params.labels ?? []),
+ 			params.parentId ?? null,
+ 			params.resolvedTypeId,
+@@ -1240,6 +1263,12 @@ async function prepareCreateIssue(
+ 		await requireWorkspaceMember(ctx, assigneeId);
+ 	}
+ 
++	// A sprint must belong to the issue's project — a sprint from another project
++	// would silently file the issue under the wrong plan.
++	if (data.sprintId) {
++		await validateSprintForProject(ctx, data.sprintId, projectId);
++	}
++
+ 	const {
+ 		resolvedTypeId,
+ 		resolvedStatusId,
+@@ -1337,6 +1366,7 @@ async function prepareCreateIssue(
+ 			resolvedStatusCategory,
+ 			priority,
+ 			assigneeId: assigneeId ?? null,
++			sprintId: data.sprintId ?? null,
+ 			labels: labels ?? [],
+ 			parentId: parentId ?? null,
+ 			resolvedTypeId,
+@@ -1478,6 +1508,7 @@ function buildSimpleFields(data: UpdateIssueData): SetValues {
+ 	}
+ 	if (data.priority !== undefined) setValues.priority = data.priority;
+ 	if ("assigneeId" in data) setValues.assigneeId = data.assigneeId ?? null;
++	if ("sprintId" in data) setValues.sprintId = data.sprintId ?? null;
+ 	if (data.labels !== undefined) setValues.labels = data.labels;
+ 	if ("parentId" in data) setValues.parentId = data.parentId ?? null;
+ 	return setValues;
+@@ -2007,6 +2038,7 @@ function buildUpdateDiffRefs(data: UpdateIssueData): Record<string, unknown> {
+ 	const diff: Record<string, unknown> = {};
+ 	if ("statusId" in data) diff.statusId = data.statusId ?? null;
+ 	if ("assigneeId" in data) diff.assigneeId = data.assigneeId ?? null;
++	if ("sprintId" in data) diff.sprintId = data.sprintId ?? null;
+ 	if ("parentId" in data) diff.parentId = data.parentId ?? null;
+ 	if ("typeId" in data) diff.typeId = data.typeId ?? null;
+ 	if (data.customFields !== undefined) diff.customFields = data.customFields;
+@@ -2206,6 +2238,11 @@ export async function updateIssue(ctx: ServiceCtx, rawId: string, raw: unknown)
+ 
+ 	settledValue(assigneeCheck);
+ 
++	// A sprint must belong to the issue's own project (same check as create).
++	if ("sprintId" in data && data.sprintId) {
++		await validateSprintForProject(ctx, data.sprintId, existing.projectId);
++	}
++
+ 	const editingBody = appendBody !== undefined || bodyEdits !== undefined;
+ 	if (editingBody) data = { ...data, body: applyBodyEdits(existing.body, bodyEdits, appendBody) };
+ 
 diff --git a/apps/api/src/services/projects.ts b/apps/api/src/services/projects.ts
 index b552527..d266827 100644
 --- a/apps/api/src/services/projects.ts
@@ -100,6 +397,394 @@ index b552527..d266827 100644
  	if (parsed.data.epicAutoClose !== undefined) setObj.epicAutoClose = parsed.data.epicAutoClose;
  	if (parsed.data.archived !== undefined) setObj.archivedAt = parsed.data.archived ? now : null;
  
+diff --git a/apps/api/src/services/resource-limits.ts b/apps/api/src/services/resource-limits.ts
+new file mode 100644
+index 0000000..e5538b7
+--- /dev/null
++++ b/apps/api/src/services/resource-limits.ts
+@@ -0,0 +1,255 @@
++import type { ServiceCtx } from "./types";
++
++// Free-plan limits, grounded in Cloudflare's own pricing/limits pages as of
++// December 2026. These are static reference data, not measured usage — keep
++// them next to the code that reports them so a docs change has one place to land.
++export const LIMITS_AS_OF = "2026-12-02";
++
++export const LIMITS_SOURCES: Record<string, string> = {
++	workers: "https://developers.cloudflare.com/workers/platform/pricing/",
++	d1: "https://developers.cloudflare.com/d1/platform/pricing/",
++	kv: "https://developers.cloudflare.com/kv/platform/pricing/",
++	r2: "https://developers.cloudflare.com/r2/pricing/",
++	"durable-objects": "https://developers.cloudflare.com/durable-objects/platform/pricing/",
++	access: "https://www.cloudflare.com/en-ca/products/access/",
++};
++
++export interface LimitEntry {
++	label: string;
++	value: string;
++}
++
++export interface D1Usage {
++	tables: Array<{ name: string; rows: number }>;
++	totalRows: number;
++	/** Database file size in bytes, when D1 exposes it (PRAGMA page_count). */
++	sizeBytes: number | null;
++}
++
++export interface KvUsage {
++	keys: number;
++	/** True when the namespace holds more keys than the single capped list. */
++	truncated: boolean;
++}
++
++export interface R2Usage {
++	objects: number;
++	totalBytes: number;
++	/** True when the bucket holds more objects than the single capped list. */
++	truncated: boolean;
++}
++
++export interface ResourceLimitsResource {
++	id: string;
++	name: string;
++	binding: string | null;
++	/** Measured usage, or null when the Worker cannot measure this resource. */
++	usage: D1Usage | KvUsage | R2Usage | null;
++	/** Why usage is null, when it is. */
++	usageNote: string | null;
++	limits: LimitEntry[];
++}
++
++export interface ResourceLimitsResult {
++	generatedAt: number;
++	limitsAsOf: string;
++	limitsSources: Record<string, string>;
++	resources: ResourceLimitsResource[];
++}
++
++// FTS shadow tables (issues_fts_data, wiki_fts_idx, …) are storage internals of
++// the issues_fts / wiki_fts virtual tables — counting them separately would
++// double-count the same content, so only the virtual tables are reported.
++const FTS_SHADOW_SUFFIXES = [
++	"_fts_content",
++	"_fts_data",
++	"_fts_docsize",
++	"_fts_idx",
++	"_fts_config",
++];
++
++function isReportableTable(name: string): boolean {
++	if (!/^[a-z][a-z0-9_]*$/.test(name)) return false;
++	if (name.startsWith("sqlite_") || name.startsWith("_")) return false;
++	return !FTS_SHADOW_SUFFIXES.some((suffix) => name.endsWith(suffix));
++}
++
++async function d1Usage(ctx: ServiceCtx): Promise<D1Usage> {
++	const { results } = await ctx.db
++		.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
++		.all<{ name: string }>();
++	const tables = (results ?? []).map((r) => r.name).filter(isReportableTable);
++	// D1 rejects a UNION ALL with more than 5 terms ("too many terms in compound
++	// SELECT"), so count in 5-table chunks — 8 count queries for ~40 tables, far
++	// under the 50-query invocation cap.
++	const rows: Array<{ name: string; rows: number }> = [];
++	for (let at = 0; at < tables.length; at += 5) {
++		const chunk = tables.slice(at, at + 5);
++		const counted =
++			(
++				await ctx.db
++					.prepare(
++						chunk
++							.map((t) => `SELECT '${t}' AS name, COUNT(*) AS rows FROM "${t}"`)
++							.join(" UNION ALL ")
++					)
++					.all<{ name: string; rows: number }>()
++			).results ?? [];
++		for (const c of counted) rows.push({ name: c.name, rows: Number(c.rows) });
++	}
++	// D1 may not expose storage pragmas; a missing size is reported as unknown,
++	// not as zero.
++	let sizeBytes: number | null = null;
++	try {
++		const pageCount = await ctx.db.prepare("PRAGMA page_count").first<{ page_count: number }>();
++		const pageSize = await ctx.db.prepare("PRAGMA page_size").first<{ page_size: number }>();
++		if (
++			pageCount &&
++			typeof pageCount.page_count === "number" &&
++			pageSize &&
++			typeof pageSize.page_size === "number"
++		) {
++			sizeBytes = pageCount.page_count * pageSize.page_size;
++		}
++	} catch {
++		sizeBytes = null;
++	}
++	return { tables: rows, totalRows: rows.reduce((sum, t) => sum + t.rows, 0), sizeBytes };
++}
++
++async function kvUsage(ctx: ServiceCtx): Promise<KvUsage | null> {
++	if (!ctx.kv) return null;
++	// One capped list call: a full key scan would burn the 1,000/day free list
++	// quota, so the count is exact up to the cap and flagged beyond it.
++	const page = await ctx.kv.list({ limit: 1000 });
++	return { keys: page.keys.length, truncated: !page.list_complete };
++}
++
++async function r2Usage(ctx: ServiceCtx): Promise<R2Usage | null> {
++	if (!ctx.r2) return null;
++	// One capped list call (ListObjects is a Class A operation); sizes ride
++	// along with the listing, so no per-object reads are needed.
++	const page = await ctx.r2.list({ limit: 1000 });
++	return {
++		objects: page.objects.length,
++		totalBytes: page.objects.reduce((sum, o) => sum + (o.size ?? 0), 0),
++		truncated: page.truncated,
++	};
++}
++
++/**
++ * Current usage of the Cloudflare resources this deployment uses, next to each
++ * resource's Free-plan limit. Usage is measured live where the Worker can see
++ * it (D1 row counts, KV key counts, R2 object counts + bytes); anything the
++ * Worker cannot see — request/CPU counters, the OAuth KV namespace (not bound
++ * to the Worker), Access seats — is reported as unmeasurable rather than
++ * guessed. No per-request counting: a KV write per request would burn the
++ * 1,000/day free write quota. No Cloudflare management API calls: no token.
++ */
++export async function getResourceLimits(ctx: ServiceCtx): Promise<ResourceLimitsResult> {
++	const [d1, kv, r2] = await Promise.all([d1Usage(ctx), kvUsage(ctx), r2Usage(ctx)]);
++	return {
++		generatedAt: Math.floor(Date.now() / 1000),
++		limitsAsOf: LIMITS_AS_OF,
++		limitsSources: LIMITS_SOURCES,
++		resources: [
++			{
++				id: "workers",
++				name: "Workers — projektor",
++				binding: null,
++				usage: null,
++				usageNote:
++					"Request and CPU usage are not visible from inside the Worker — Cloudflare reports them in the dashboard, not to the Worker.",
++				limits: [
++					{ label: "Requests", value: "100,000 / day" },
++					{ label: "CPU time", value: "10 ms per invocation" },
++					{ label: "Burst rate", value: "1,000 requests / min" },
++					{ label: "Memory", value: "128 MB" },
++				],
++			},
++			{
++				id: "d1",
++				name: "D1 — projektor",
++				binding: "DB",
++				usage: d1,
++				usageNote: null,
++				limits: [
++					{ label: "Rows read", value: "5,000,000 / day" },
++					{ label: "Rows written", value: "100,000 / day" },
++					{ label: "Storage", value: "5 GB total (account)" },
++					{ label: "Database size", value: "500 MB" },
++					{ label: "Databases", value: "10 per account" },
++					{ label: "Queries per Worker invocation", value: "50" },
++				],
++			},
++			{
++				id: "kv",
++				name: "Workers KV — projektor",
++				binding: "KV",
++				usage: kv,
++				usageNote: null,
++				limits: [
++					{ label: "Keys read", value: "100,000 / day" },
++					{ label: "Keys written", value: "1,000 / day" },
++					{ label: "Keys deleted", value: "1,000 / day" },
++					{ label: "List requests", value: "1,000 / day" },
++					{ label: "Stored data", value: "1 GB" },
++					{ label: "Namespaces", value: "1,000 per account" },
++					{ label: "Max value size", value: "25 MiB" },
++				],
++			},
++			{
++				id: "kv-oauth",
++				name: "Workers KV — projektor-oauth",
++				binding: "OAUTH_KV",
++				usage: null,
++				usageNote:
++					"Usage is not visible from inside the Worker — this namespace holds OAuth grants and tokens and is not bound to it.",
++				limits: [
++					{ label: "Keys read", value: "100,000 / day" },
++					{ label: "Keys written", value: "1,000 / day" },
++					{ label: "Keys deleted", value: "1,000 / day" },
++					{ label: "List requests", value: "1,000 / day" },
++					{ label: "Stored data", value: "1 GB" },
++				],
++			},
++			{
++				id: "r2",
++				name: "R2 — projektor-files",
++				binding: "R2",
++				usage: r2,
++				usageNote: null,
++				limits: [
++					{ label: "Storage", value: "10 GB-month / month" },
++					{ label: "Class A operations", value: "1,000,000 / month" },
++					{ label: "Class B operations", value: "10,000,000 / month" },
++					{ label: "Egress", value: "Free" },
++				],
++			},
++			{
++				id: "durable-objects",
++				name: "Durable Objects — RATE_LIMITER",
++				binding: "RATE_LIMITER",
++				usage: null,
++				usageNote:
++					"Request and duration usage are not visible from inside the Worker — Cloudflare reports them in the dashboard, not to the Worker.",
++				limits: [
++					{ label: "Requests", value: "100,000 / day" },
++					{ label: "Duration", value: "13,000 GB-s / day" },
++					{ label: "SQLite rows read", value: "5,000,000 / day" },
++					{ label: "SQLite rows written", value: "100,000 / day" },
++					{ label: "SQL stored data", value: "5 GB total" },
++				],
++			},
++			{
++				id: "access",
++				name: "Cloudflare Access — projektor",
++				binding: null,
++				usage: null,
++				usageNote:
++					"Seat usage is not visible from inside the Worker — Cloudflare reports it in the Zero Trust dashboard, not to the Worker.",
++				limits: [{ label: "Users", value: "50" }],
++			},
++		],
++	};
++}
+diff --git a/apps/api/src/test/issues.test.ts b/apps/api/src/test/issues.test.ts
+index f2d81b3..1648a83 100644
+--- a/apps/api/src/test/issues.test.ts
++++ b/apps/api/src/test/issues.test.ts
+@@ -18,6 +18,7 @@ import {
+ 	seedWorkspaceRoles,
+ 	toolError,
+ } from "./helpers";
++import { resetRateLimits } from "./rate-limit-reset";
+ 
+ async function callMcpTool(
+ 	workspaceId: string,
+@@ -3280,3 +3281,114 @@ describe("get_issue: a ref in `id` resolves like `ref` (PROJ-977)", () => {
+ 		expect(await getTitleOrCode({ id: "NOPE-1" })).toBe("not_found");
+ 	});
+ });
++
++describe("Issues — sprint assignment", () => {
++	let token: string;
++	let slug: string;
++	let workspaceId: string;
++	let projectId: string;
++	let otherProjectId: string;
++	let sprintId: string;
++	let otherSprintId: string;
++
++	async function createSprint(project: string, name: string) {
++		const res = await SELF.fetch("http://localhost/api/sprints", {
++			method: "POST",
++			headers: authHeaders(token, slug),
++			body: JSON.stringify({ projectId: project, name }),
++		});
++		expect(res.status).toBe(201);
++		return (await res.json()) as { id: string };
++	}
++
++	async function createIssue(body: Record<string, unknown>) {
++		return SELF.fetch("http://localhost/api/issues", {
++			method: "POST",
++			headers: authHeaders(token, slug),
++			body: JSON.stringify(body),
++		});
++	}
++
++	async function getIssue(id: string) {
++		const res = await SELF.fetch(`http://localhost/api/issues/${id}`, {
++			headers: authHeaders(token, slug),
++		});
++		expect(res.status).toBe(200);
++		return (await res.json()) as Record<string, unknown>;
++	}
++
++	beforeEach(async () => {
++		({ token, slug, workspaceId, projectId } = await seedProjectFixture({ role: "owner" }));
++		otherProjectId = (await seedProject(workspaceId, "ROVI")).id;
++		sprintId = (await createSprint(projectId, "Sprint 1")).id;
++		otherSprintId = (await createSprint(otherProjectId, "Other sprint")).id;
++	});
++
++	it("POST with sprintId creates the issue in that sprint", async () => {
++		const res = await createIssue({ projectId, title: "Sprint work", sprintId });
++		expect(res.status).toBe(201);
++		const { id } = (await res.json()) as { id: string };
++		expect((await getIssue(id)).sprint_id).toBe(sprintId);
++	});
++
++	it("POST with a sprint from another project is rejected", async () => {
++		const res = await createIssue({ projectId, title: "Wrong sprint", sprintId: otherSprintId });
++		expect(res.status).toBe(400);
++	});
++
++	it("POST with a nonexistent sprint is rejected", async () => {
++		const res = await createIssue({
++			projectId,
++			title: "Ghost sprint",
++			sprintId: crypto.randomUUID(),
++		});
++		expect(res.status).toBe(400);
++	});
++
++	it("PATCH sprintId moves the issue, PATCH sprintId null clears it", async () => {
++		const created = await createIssue({ projectId, title: "Movable" });
++		const { id } = (await created.json()) as { id: string };
++
++		const moved = await SELF.fetch(`http://localhost/api/issues/${id}`, {
++			method: "PATCH",
++			headers: authHeaders(token, slug),
++			body: JSON.stringify({ sprintId }),
++		});
++		expect(moved.status).toBe(200);
++		expect((await getIssue(id)).sprint_id).toBe(sprintId);
++
++		// The move + read above already spent this test's rate-limit budget.
++		await resetRateLimits();
++		const cleared = await SELF.fetch(`http://localhost/api/issues/${id}`, {
++			method: "PATCH",
++			headers: authHeaders(token, slug),
++			body: JSON.stringify({ sprintId: null }),
++		});
++		expect(cleared.status).toBe(200);
++		expect((await getIssue(id)).sprint_id).toBeNull();
++	});
++
++	it("PATCH with a sprint from another project is rejected", async () => {
++		const created = await createIssue({ projectId, title: "Movable 2" });
++		const { id } = (await created.json()) as { id: string };
++		const res = await SELF.fetch(`http://localhost/api/issues/${id}`, {
++			method: "PATCH",
++			headers: authHeaders(token, slug),
++			body: JSON.stringify({ sprintId: otherSprintId }),
++		});
++		expect(res.status).toBe(400);
++	});
++
++	it("GET /api/issues?sprintId= lists only that sprint's issues", async () => {
++		await createIssue({ projectId, title: "In sprint", sprintId });
++		await createIssue({ projectId, title: "Not in sprint" });
++
++		const res = await SELF.fetch(`http://localhost/api/issues?sprintId=${sprintId}`, {
++			headers: authHeaders(token, slug),
++		});
++		expect(res.status).toBe(200);
++		const page = (await res.json()) as { items: Array<Record<string, unknown>> };
++		expect(page.items).toHaveLength(1);
++		expect(page.items[0].title).toBe("In sprint");
++	});
++});
 diff --git a/apps/api/src/test/migrations.ts b/apps/api/src/test/migrations.ts
 index 9f7172d..b210d44 100644
 --- a/apps/api/src/test/migrations.ts
@@ -186,27 +871,821 @@ index f46d4db..9c83793 100644
  	it("PATCH /api/projects/:id returns 409 when renaming the key onto another project's key (PROJ-983)", async () => {
  		const mk = async (name: string, key: string) =>
  			(await (
+diff --git a/apps/api/src/test/resource-limits.test.ts b/apps/api/src/test/resource-limits.test.ts
+new file mode 100644
+index 0000000..5c1712d
+--- /dev/null
++++ b/apps/api/src/test/resource-limits.test.ts
+@@ -0,0 +1,110 @@
++import { SELF } from "cloudflare:test";
++import { beforeEach, describe, expect, it } from "vitest";
++import { authHeaders, seedIssue, seedProjectFixture, seedWorkspaceRoles } from "./helpers";
++
++describe("Resource limits API", () => {
++	let token: string;
++	let slug: string;
++	let workspaceId: string;
++	let projectId: string;
++	let userId: string;
++
++	beforeEach(async () => {
++		({ token, slug, workspaceId, userId, projectId } = await seedProjectFixture({
++			role: "owner",
++		}));
++	});
++
++	async function getLimits(authToken: string, authSlug: string) {
++		return SELF.fetch("http://localhost/api/admin/resource-limits", {
++			headers: authHeaders(authToken, authSlug),
++		});
++	}
++
++	type LimitsBody = {
++		generatedAt: number;
++		limitsAsOf: string;
++		limitsSources: Record<string, string>;
++		resources: Array<{
++			id: string;
++			name: string;
++			binding: string | null;
++			usage: Record<string, unknown> | null;
++			usageNote: string | null;
++			limits: Array<{ label: string; value: string }>;
++		}>;
++	};
++
++	it("GET returns live usage next to Free-plan limits", async () => {
++		await seedIssue(workspaceId, projectId, userId, { title: "Counted issue" });
++
++		const res = await getLimits(token, slug);
++		expect(res.status).toBe(200);
++		const body = (await res.json()) as LimitsBody;
++		expect(body.limitsAsOf).toBe("2026-12-02");
++		expect(body.generatedAt).toBeGreaterThan(0);
++
++		const byId = new Map(body.resources.map((r) => [r.id, r]));
++		expect([...byId.keys()]).toEqual([
++			"workers",
++			"d1",
++			"kv",
++			"kv-oauth",
++			"r2",
++			"durable-objects",
++			"access",
++		]);
++
++		// D1: the seeded issue shows up in the per-table counts.
++		const d1 = byId.get("d1");
++		const d1Usage = d1?.usage as unknown as {
++			tables: Array<{ name: string; rows: number }>;
++			totalRows: number;
++			sizeBytes: number | null;
++		};
++		expect(d1Usage.totalRows).toBeGreaterThan(0);
++		expect(d1Usage.tables.find((t) => t.name === "issues")?.rows).toBe(1);
++		expect(d1Usage.tables.find((t) => t.name === "projects")?.rows).toBe(1);
++		expect(d1?.limits.find((l) => l.label === "Rows read")?.value).toBe("5,000,000 / day");
++		expect(d1?.limits.find((l) => l.label === "Database size")?.value).toBe("500 MB");
++
++		// KV + R2: measured live (empty in a fresh test worker, but present).
++		const kv = byId.get("kv");
++		const kvUsage = kv?.usage as unknown as { keys: number; truncated: boolean };
++		expect(typeof kvUsage.keys).toBe("number");
++		expect(kvUsage.truncated).toBe(false);
++		expect(kv?.limits.find((l) => l.label === "Keys read")?.value).toBe("100,000 / day");
++
++		const r2 = byId.get("r2");
++		const r2Usage = r2?.usage as unknown as { objects: number; totalBytes: number };
++		expect(r2Usage.objects).toBe(0);
++		expect(r2Usage.totalBytes).toBe(0);
++		expect(r2?.limits.find((l) => l.label === "Storage")?.value).toBe("10 GB-month / month");
++
++		// Workers: limits known, usage honestly unmeasurable from inside.
++		const workers = byId.get("workers");
++		expect(workers?.usage).toBeNull();
++		expect(workers?.usageNote).toMatch(/not visible from inside the Worker/);
++		expect(workers?.limits.find((l) => l.label === "Requests")?.value).toBe("100,000 / day");
++
++		// Durable Objects + Access: same shape.
++		expect(byId.get("durable-objects")?.usage).toBeNull();
++		expect(byId.get("durable-objects")?.limits.find((l) => l.label === "Requests")?.value).toBe(
++			"100,000 / day"
++		);
++		expect(byId.get("access")?.usage).toBeNull();
++		expect(byId.get("access")?.limits.find((l) => l.label === "Users")?.value).toBe("50");
++
++		// The OAuth KV namespace is not bound to the Worker, so its usage is null.
++		expect(byId.get("kv-oauth")?.usage).toBeNull();
++		expect(byId.get("kv-oauth")?.usageNote).toMatch(/not bound to it/);
++	});
++
++	it("refuses non-admin roles", async () => {
++		const roles = await seedWorkspaceRoles();
++		const memberRes = await getLimits(roles.member.token, roles.workspace.slug);
++		expect(memberRes.status).toBe(403);
++		const viewerRes = await getLimits(roles.viewer.token, roles.workspace.slug);
++		expect(viewerRes.status).toBe(403);
++	});
++});
+diff --git a/apps/docs/src/content/docs/agents/tool-catalog.md b/apps/docs/src/content/docs/agents/tool-catalog.md
+index dc0ba5a..7e820f5 100644
+--- a/apps/docs/src/content/docs/agents/tool-catalog.md
++++ b/apps/docs/src/content/docs/agents/tool-catalog.md
+@@ -12,7 +12,7 @@ running server.
+ 
+ <!-- gen-mcp-catalog:start - generated block; run `pnpm --filter @projektor/api gen:catalog` to refresh -->
+ 
+-**126 tools across 24 domains.**
++**127 tools across 25 domains.**
+ 
+ ## Coordination
+ 
+@@ -103,7 +103,7 @@ running server.
+ | `list_projects` | List projects in the workspace. Archived projects are excluded by default. | read-only |
+ | `create_project` | Create a new project in the workspace | write |
+ | `get_project` | Get a project by ID (or by its URL slug) | read-only |
+-| `update_project` | Update a project name, description, archived state, or epic-closing behaviour (owner/admin only). Set archived: true to hide it from the default project list, false to restore it. epicAutoClose: true closes an epic automatically when its last child is done/cancelled; false (default) makes update_issue/finish_work return parentReadyToClose:{ref} instead. | write |
++| `update_project` | Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin only). Set archived: true to hide it from the default project list, false to restore it. epicAutoClose: true closes an epic automatically when its last child is done/cancelled; false (default) makes update_issue/finish_work return parentReadyToClose:{ref} instead. | write |
+ | `delete_project` | Delete a project and all its issues (owner only) | destructive |
+ 
+ ### Project activity (`project-activity`)
+@@ -264,4 +264,10 @@ running server.
+ |------|-------------|------|
+ | `get_tool_usage` | MCP tool-call telemetry for this workspace: per tool, the calls, error results (with counts per error code), average server latency and total/average response bytes (a proxy for the tokens agents spend reading results), sorted by bytes. Counted from the start of a UTC day; defaults to the last 7 days. Use it to find the tools whose results cost agents the most. Returns available:false when the deployment has not configured reading usage back from Analytics Engine. | read-only |
+ 
++### Resource limits (`resource-limits`)
++
++| Tool | Description | Kind |
++|------|-------------|------|
++| `get_resource_limits` | Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1, KV, R2, Durable Objects, Access) | read-only |
++
+ <!-- gen-mcp-catalog:end -->
+diff --git a/apps/docs/src/generated/mcp-stats.json b/apps/docs/src/generated/mcp-stats.json
+index 7b7206b..1f39ebc 100644
+--- a/apps/docs/src/generated/mcp-stats.json
++++ b/apps/docs/src/generated/mcp-stats.json
+@@ -1,4 +1,4 @@
+ {
+-	"tools": 126,
+-	"domains": 24
++	"tools": 127,
++	"domains": 25
+ }
+diff --git a/apps/docs/src/generated/openapi.json b/apps/docs/src/generated/openapi.json
+index aa8a420..66dfe1b 100644
+--- a/apps/docs/src/generated/openapi.json
++++ b/apps/docs/src/generated/openapi.json
+@@ -16,6 +16,58 @@
+ 		}
+ 	],
+ 	"paths": {
++		"/api/admin/resource-limits": {
++			"get": {
++				"operationId": "get_resource_limits",
++				"tags": [
++					"resource-limits"
++				],
++				"summary": "Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1, KV, R2, Durable Objects, Access)",
++				"description": "Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1, KV, R2, Durable Objects, Access)",
++				"parameters": [
++					{
++						"$ref": "#/components/parameters/WorkspaceSlug"
++					}
++				],
++				"responses": {
++					"200": {
++						"description": "OK",
++						"content": {
++							"application/json": {
++								"schema": {}
++							}
++						}
++					},
++					"400": {
++						"$ref": "#/components/responses/Error"
++					},
++					"401": {
++						"$ref": "#/components/responses/Error"
++					},
++					"403": {
++						"$ref": "#/components/responses/Error"
++					},
++					"404": {
++						"$ref": "#/components/responses/Error"
++					},
++					"409": {
++						"$ref": "#/components/responses/Error"
++					}
++				},
++				"x-tier": "read",
++				"x-min-role": "admin",
++				"x-keywords": [
++					"cloudflare",
++					"limits",
++					"usage",
++					"quota",
++					"free plan",
++					"d1",
++					"kv",
++					"r2"
++				]
++			}
++		},
+ 		"/api/agent-messages": {
+ 			"post": {
+ 				"operationId": "post_message",
+@@ -2272,6 +2324,10 @@
+ 										"type": "string",
+ 										"format": "uuid"
+ 									},
++									"sprintId": {
++										"type": "string",
++										"format": "uuid"
++									},
+ 									"type": {
+ 										"description": "Task type by key or name, case-insensitive (e.g. bug, epic) — the same value list_issues/get_issue return as `type`. Alternative to typeId.",
+ 										"type": "string",
+@@ -2674,6 +2730,10 @@
+ 													"type": "string",
+ 													"format": "uuid"
+ 												},
++												"sprintId": {
++													"type": "string",
++													"format": "uuid"
++												},
+ 												"type": {
+ 													"description": "Task type by key or name, case-insensitive (e.g. bug, epic) — the same value list_issues/get_issue return as `type`. Alternative to typeId.",
+ 													"type": "string",
+@@ -3472,6 +3532,13 @@
+ 										],
+ 										"format": "uuid"
+ 									},
++									"sprintId": {
++										"type": [
++											"string",
++											"null"
++										],
++										"format": "uuid"
++									},
+ 									"labels": {
+ 										"maxItems": 20,
+ 										"type": "array",
+@@ -4663,6 +4730,11 @@
+ 										],
+ 										"minimum": 1,
+ 										"maximum": 100
++									},
++									"color": {
++										"description": "Optional color (hex or named)",
++										"type": "string",
++										"maxLength": 50
+ 									}
+ 								},
+ 								"required": [
+@@ -4772,8 +4844,8 @@
+ 				"tags": [
+ 					"projects"
+ 				],
+-				"summary": "Update a project name, description, archived state, or epic-closing behaviour (owner/admin only)",
+-				"description": "Update a project name, description, archived state, or epic-closing behaviour (owner/admin only). Set archived: true to hide it from the default project list, false to restore it. epicAutoClose: true closes an epic automatically when its last child is done/cancelled; false (default) makes update_issue/finish_work return parentReadyToClose:{ref} instead.",
++				"summary": "Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin only)",
++				"description": "Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin only). Set archived: true to hide it from the default project list, false to restore it. epicAutoClose: true closes an epic automatically when its last child is done/cancelled; false (default) makes update_issue/finish_work return parentReadyToClose:{ref} instead.",
+ 				"parameters": [
+ 					{
+ 						"name": "id",
+@@ -4822,6 +4894,14 @@
+ 										"minimum": 1,
+ 										"maximum": 100
+ 									},
++									"color": {
++										"description": "New project color (hex or named; null clears it)",
++										"type": [
++											"string",
++											"null"
++										],
++										"maxLength": 50
++									},
+ 									"archived": {
+ 										"description": "Archive (true) or unarchive (false)",
+ 										"type": "boolean"
+diff --git a/apps/docs/src/generated/search-index.json b/apps/docs/src/generated/search-index.json
+index edffb3f..f56e470 100644
+--- a/apps/docs/src/generated/search-index.json
++++ b/apps/docs/src/generated/search-index.json
+@@ -1 +1 @@
+-{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, archived state, or epic-closing behaviour (owner/admin only)","params":["name","key","description","agentWipLimit","archived","epicAutoClose","id"]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
++{"domains":{"agent-messages":{"keywords":["chat","coordination","channel","broadcast","fleet","notify"],"ops":[{"id":"list_messages","tier":"read","summary":"List coordination messages for a channel (workspace by default, an issue, or a project), newest fir…","params":["scope","projectId","cursor","limit","order","since","verbose"]},{"id":"post_message","tier":"write","summary":"Post a coordination message to a channel so the agent fleet can communicate","params":["scope","projectId","agentId","body","verbose"]}]},"agents":{"keywords":["session","agent","worker","heartbeat","fleet","who is working"],"ops":[{"id":"end_agent","tier":"write","summary":"End an agent session","params":["id","agentId"]},{"id":"finish_work","tier":"write","summary":"Optionally transition an issue (completion-report rules apply, same as update_issue), then release…","params":["sessionId","issue","completionReport","status","verbose"]},{"id":"heartbeat_agent","tier":"write","summary":"Send a heartbeat to keep an agent session active","params":["id","agentId"]},{"id":"list_active_agents","tier":"read","summary":"List agent sessions in the workspace, optionally filtered by issue or project","params":["issueId","projectId","includeStale","verbose"]},{"id":"register_agent","tier":"write","summary":"Register an agent session, optionally linked to an issue","params":["issueId","name","kind","verbose"]},{"id":"start_work","tier":"write","summary":"Register an agent session and claim an issue (plus files, if given) in one call","params":["issue","paths","name","verbose"]}]},"code-heatmap":{"keywords":["files","hotspots","claims","contention","codebase","directories"],"ops":[{"id":"get_code_heatmap","tier":"read","summary":"Where work lands in the codebase, from file-claim history","params":["projectId","since","until","prefix","mode"]}]},"comments":{"keywords":["discussion","note","reply","thread","remark","feedback"],"ops":[{"id":"add_comment","tier":"write","summary":"Add a comment to an issue (UUID or ref like PROJ-42)","params":["issueId","body"]},{"id":"delete_comment","tier":"destructive","summary":"Delete a comment (author, admin, or owner)","params":["issueId","commentId"]},{"id":"list_comments","tier":"read","summary":"List comments on an issue (UUID or ref like PROJ-42), oldest first","params":["issueId","limit","cursor","latest","bodyChars","verbose"]},{"id":"update_comment","tier":"write","summary":"Update the body of a comment (author only)","params":["issueId","commentId","body"]}]},"custom-fields":{"keywords":["custom fields","fields","attributes","metadata","schema","properties"],"ops":[{"id":"create_custom_field_def","tier":"write","summary":"Create a new custom field definition (owner/admin only)","params":["key","label","type","options","projectId"]},{"id":"delete_custom_field_def","tier":"destructive","summary":"Delete a custom field definition (owner/admin only)","params":["id"]},{"id":"list_custom_field_defs","tier":"read","summary":"List all custom field definitions for the workspace","params":["projectId"]},{"id":"update_custom_field_def","tier":"write","summary":"Update a custom field definition label or options (owner/admin only)","params":["label","options","id"]}]},"feedback":{"keywords":["feedback","survey","nps","rating","widget","user research","triage"],"ops":[{"id":"convert_feedback_to_issue","tier":"write","summary":"Convert a feedback item into a tracked issue","params":["projectId","feedbackId"]},{"id":"create_feedback_source","tier":"write","summary":"Create a feedback source for a project","params":["projectId","name","description","allowedOrigins"]},{"id":"get_feedback_source","tier":"read","summary":"Look up a single feedback source by id, including its projectId","params":["sourceId"]},{"id":"list_feedback","tier":"read","summary":"List a project's submitted feedback (read/triage, not source management)","params":["projectId","status","sourceId"]},{"id":"list_feedback_sources","tier":"read","summary":"List a project's feedback sources","params":["projectId"]},{"id":"revoke_feedback_source","tier":"destructive","summary":"Permanently revoke a feedback source","params":["sourceId","projectId"]},{"id":"rotate_feedback_source_token","tier":"destructive","summary":"Generate a new token for a feedback source","params":["sourceId","projectId"]},{"id":"update_feedback_source","tier":"write","summary":"Update a feedback source's name, description, or active state","params":["sourceId","projectId","name","description","isActive"]},{"id":"update_feedback_status","tier":"write","summary":"Update a feedback item's triage status ('new'/'reviewed'/'actioned')","params":["projectId","feedbackId","status"]}]},"file-claims":{"keywords":["lock","files","conflict","who is editing","reserve","paths"],"ops":[{"id":"claim_files","tier":"write","summary":"Claim one or more repo file paths for an issue so the parallel fleet can see what is taken","params":["issueId","agentId","paths","force","verbose"]},{"id":"list_file_claims","tier":"read","summary":"List active file claims in the workspace, optionally filtered by issue, path or project","params":["issueId","path","projectId","includeStale","verbose"]},{"id":"release_files","tier":"destructive","summary":"Release file claims","params":["paths","issueId","agentId"]}]},"files":{"keywords":["attachment","upload","file","link","url","document"],"ops":[{"id":"create_link_attachment","tier":"write","summary":"Attach a wiki-page reference or an external URL to an issue or wiki page","params":["kind","entityType","entityId","wikiPageId","url","label"]},{"id":"delete_attachment","tier":"destructive","summary":"Delete an attachment by id","params":["id"]},{"id":"get_attachment","tier":"read","summary":"Get attachment metadata by id","params":["id"]},{"id":"list_attachments","tier":"read","summary":"List attachments (files, wiki-page links, URLs) on an issue or wiki page","params":["entityType","entityId"]}]},"flow-metrics":{"keywords":["cycle time","lead time","throughput","wip","cfd","dora","velocity","aging"],"ops":[{"id":"get_flow_metrics","tier":"read","summary":"Time-in-state (leadTime, cycleTime, timeInProgress, reviewLatency, agingWip), collaboration-shape (…","params":["projectId","since","until","granularity","agingWipLimit","verbose"]}]},"groups":{"keywords":["access","permission","team","role","grant","membership"],"ops":[{"id":"add_group_member","tier":"write","summary":"Add a workspace member to an access group (owner/admin only)","params":["userId","groupId"]},{"id":"create_group","tier":"write","summary":"Create an access group (owner/admin only)","params":["name","description"]},{"id":"delete_group","tier":"destructive","summary":"Delete an access group","params":["id"]},{"id":"get_group","tier":"read","summary":"Get an access group with its members and project grants","params":["id"]},{"id":"list_groups","tier":"read","summary":"List access groups","params":[]},{"id":"list_member_groups","tier":"read","summary":"List every workspace member with the access groups they belong to (owner/admin only)","params":[]},{"id":"remove_group_grant","tier":"destructive","summary":"Remove an access group's grant on a project (owner/admin only)","params":["groupId","projectId"]},{"id":"remove_group_member","tier":"destructive","summary":"Remove a member from an access group (owner/admin only)","params":["groupId","userId"]},{"id":"set_group_grant","tier":"write","summary":"Grant an access group a role on a project (upsert","params":["projectId","role","groupId"]},{"id":"update_group","tier":"write","summary":"Rename an access group or change its description (owner/admin only)","params":["name","description","id"]}]},"issue-leases":{"keywords":["lease","lock","claim","own","reserve","double work"],"ops":[{"id":"claim_issue","tier":"write","summary":"Atomically lease an issue to an agent session so the parallel fleet doesn't double-work it","params":["issueId","agentId","verbose"]},{"id":"list_issue_leases","tier":"read","summary":"List active issue leases in the workspace, optionally filtered by issue, agent or project","params":["issueId","agentId","projectId","includeStale","verbose"]},{"id":"release_issue","tier":"destructive","summary":"Release the active lease on an issue, optionally only if held by a given agent session","params":["issueId","agentId"]}]},"issue-links":{"keywords":["dependencies","blocks","blocked by","relates","duplicates","follow-up"],"ops":[{"id":"create_issue_link","tier":"write","summary":"Create a typed link between two issues (blocks, blocked_by, relates_to, duplicates, follows_from)","params":["sourceIssueId","targetIssueId","type"]},{"id":"create_issue_links","tier":"write","summary":"Create up to 100 issue links in one call, e.g","params":["links"]},{"id":"delete_issue_link","tier":"destructive","summary":"Delete an issue link by ID","params":["id"]},{"id":"list_issue_links","tier":"read","summary":"List all links for an issue (shows effective type from this issue's perspective)","params":["issueId"]}]},"issues":{"keywords":["issue","ticket","task","bug","story","epic","backlog","work item"],"ops":[{"id":"create_issue","tier":"write","summary":"Create a new issue in a project","params":["projectId","title","body","status","statusId","priority","assigneeId","sprintId","type","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","links"]},{"id":"create_issues","tier":"write","summary":"Create up to 50 issues in one project in one call","params":["projectId","items"]},{"id":"delete_issue","tier":"destructive","summary":"Delete an issue by ID or ref (e.g","params":["id"]},{"id":"get_issue","tier":"read","summary":"Get a single issue by ID or project key + number (e.g","params":["id","cursor","view","verbose","fields"]},{"id":"get_issues","tier":"read","summary":"Fetch up to 50 issues in one call, by ref (e.g","params":["refs","ids","includeBody","bodyChars","view","verbose","fields"]},{"id":"get_prioritized_issues","tier":"read","summary":"Return open issues ranked by a composite score","params":["limit","includeBacklog","excludeClaimed","includeNotReady","projectId","bodyChars","verbose"]},{"id":"list_issues","tier":"read","summary":"List issues in the workspace, optionally filtered by status, priority, project, or assignee","params":["status","statusId","statusIds","category","open","priority","priorities","projectId","assignee","parentId","noParent","typeId","excludeTypeIds","sprintId","labels","labelsMode","cfKey","cfOp","cfValue","completedAfter","completedBefore","updatedAfter","updatedBefore","needsAudit","includeRollups","includeBody","cursor","limit","bodyChars","view","verbose","fields"]},{"id":"search_issues","tier":"read","summary":"Search issues by keyword in title or body, or by exact label text (an issue whose label equals the…","params":["query","projectId","labels","labelsMode","limit","includeBody","view","verbose","fields"]},{"id":"update_issue","tier":"write","summary":"Update an issue","params":["title","body","appendBody","bodyEdits","status","statusId","priority","assigneeId","sprintId","labels","parentId","typeId","customFields","agentSessionId","completionReport","comment","id"]}]},"link-previews":{"keywords":["url","opengraph","unfurl","link card","metadata","title"],"ops":[{"id":"get_link_preview","tier":"read","summary":"Preview a link","params":["url"]}]},"playbooks":{"keywords":["playbook","recipe","pattern","epic-goal","how to","template"],"ops":[{"id":"compose_playbook","tier":"write","summary":"Fill a playbook template server-side using live project data (epic title, open child count, agent W…","params":["name","params"]},{"id":"get_playbook","tier":"read","summary":"Fetch a shipped playbook's full content by name","params":["name"]},{"id":"list_playbooks","tier":"read","summary":"List shipped agent playbooks","params":[]}]},"project-activity":{"keywords":["history","events","recent changes","audit","feed"],"ops":[{"id":"list_project_activity","tier":"read","summary":"List recent activity events for a project across issues, comments, wiki pages, and sprints","params":["projectId","since","limit"]}]},"projects":{"keywords":["project","board","repo","workstream","archive","key"],"ops":[{"id":"create_project","tier":"write","summary":"Create a new project in the workspace","params":["name","key","description","agentWipLimit","color"]},{"id":"delete_project","tier":"destructive","summary":"Delete a project and all its issues (owner only)","params":["id"]},{"id":"get_project","tier":"read","summary":"Get a project by ID (or by its URL slug)","params":["id"]},{"id":"list_projects","tier":"read","summary":"List projects in the workspace","params":["includeArchived"]},{"id":"update_project","tier":"write","summary":"Update a project name, description, color, archived state, or epic-closing behaviour (owner/admin o…","params":["name","key","description","agentWipLimit","color","archived","epicAutoClose","id"]}]},"resource-limits":{"keywords":["cloudflare","limits","usage","quota","free plan","d1","kv","r2"],"ops":[{"id":"get_resource_limits","tier":"read","summary":"Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1,…","params":[]}]},"sprints":{"keywords":["iteration","cycle","milestone","timebox","plan","schedule"],"ops":[{"id":"complete_sprint","tier":"write","summary":"Mark an active sprint as completed","params":["id"]},{"id":"create_sprint","tier":"write","summary":"Create a new sprint in a project","params":["projectId","name","goal","startDate","endDate"]},{"id":"delete_sprint","tier":"destructive","summary":"Delete a sprint (issues in the sprint will have their sprint_id cleared)","params":["id"]},{"id":"get_sprint","tier":"read","summary":"Get a sprint by ID","params":["id"]},{"id":"list_sprints","tier":"read","summary":"List sprints for a project, ordered by creation date","params":["projectId"]},{"id":"move_issues_to_sprint","tier":"write","summary":"Bulk move issues into a sprint by setting their sprint_id","params":["issueIds","sprintId"]},{"id":"update_sprint","tier":"write","summary":"Update sprint fields","params":["name","goal","status","startDate","endDate","id"]}]},"task-statuses":{"keywords":["status","workflow","column","state"],"ops":[{"id":"create_task_status","tier":"write","summary":"Create a new task status for the workspace (owner/admin only)","params":["key","name","category","color","position","isDefault","isReviewStep","isBacklog"]},{"id":"delete_task_status","tier":"destructive","summary":"Delete a task status (owner/admin only)","params":["id"]},{"id":"list_task_statuses","tier":"read","summary":"List all task statuses configured for the workspace","params":[]},{"id":"update_task_status","tier":"write","summary":"Update a task status (owner/admin only)","params":["name","category","color","position","isDefault","isReviewStep","isBacklog","id"]}]},"task-types":{"keywords":["issue type","kind","category"],"ops":[{"id":"create_task_type","tier":"write","summary":"Create a new task type for the workspace (owner/admin only)","params":["key","name","color","icon","position","isDefault"]},{"id":"delete_task_type","tier":"destructive","summary":"Delete a task type (owner/admin only)","params":["id"]},{"id":"list_task_types","tier":"read","summary":"List all task types configured for the workspace","params":[]},{"id":"update_task_type","tier":"write","summary":"Update a task type (owner/admin only)","params":["name","color","icon","position","isDefault","id"]}]},"tool-usage":{"keywords":["telemetry","tokens","cost","mcp","analytics","response size"],"ops":[{"id":"get_tool_usage","tier":"read","summary":"MCP tool-call telemetry for this workspace","params":["since","until","tool","limit"]}]},"wiki":{"keywords":["wiki","page","doc","documentation","knowledge base","note","runbook"],"ops":[{"id":"backfill_wiki_links","tier":"write","summary":"Idempotent, safe-to-re-run recompute of the wiki_links graph for pages in the workspace, one page-b…","params":["cursor","pageBudget","updatedSince"]},{"id":"create_wiki_page","tier":"write","summary":"Create a new wiki page","params":["title","slug","content","templateSlug","parentId","projectId"]},{"id":"delete_wiki_page","tier":"destructive","summary":"Delete a wiki page by slug (not allowed for viewers)","params":["slug","cascade"]},{"id":"discard_wiki_draft","tier":"destructive","summary":"Delete the calling user's draft for a wiki page by id or slug (a no-op if there is none)","params":["slug"]},{"id":"get_backlinks","tier":"read","summary":"List pages that link to the given page via a resolved [[wikilink]] or same-workspace URL (id-backed…","params":["slug"]},{"id":"get_wiki_draft","tier":"read","summary":"Get the calling user's saved server-side draft for a wiki page by id or slug (server-side, so a dra…","params":["slug"]},{"id":"get_wiki_page","tier":"read","summary":"Get a wiki page by slug","params":["slug","maxChars","cursor","section"]},{"id":"get_wiki_revision","tier":"read","summary":"Get the content of a specific wiki revision by its ID","params":["slug","revisionId"]},{"id":"get_wiki_revision_diff","tier":"read","summary":"Server-side unified diff between one revision (revisionId) and either another revision or the page'…","params":["slug","revisionId","against"]},{"id":"list_broken_wiki_links","tier":"read","summary":"List unresolved wiki links in the workspace","params":["projectId"]},{"id":"list_stale_pages","tier":"read","summary":"Maintenance queue of wiki pages that need re-verification","params":["projectId","limit","offset","includeWorkspacePages"]},{"id":"list_wiki_changes","tier":"read","summary":"Cheap delta feed of wiki page changes since a unix-seconds timestamp","params":["since","cursor","limit","projectId","watchedOnly"]},{"id":"list_wiki_notifications","tier":"read","summary":"List the calling user's wiki watch notifications (newest first)","params":["unreadOnly","limit","offset"]},{"id":"list_wiki_pages","tier":"read","summary":"List wiki pages in the workspace, optionally filtered by parent, project, frontmatter type/status,…","params":["parentId","projectId","type","status","tags","includeTemplates","includeWorkspacePages","sort","limit"]},{"id":"list_wiki_revisions","tier":"read","summary":"List revision history for a wiki page","params":["slug"]},{"id":"list_wiki_templates","tier":"read","summary":"List pages flagged as templates (frontmatter `template","params":["projectId"]},{"id":"list_wiki_trash","tier":"read","summary":"List trashed (soft-deleted) wiki pages in the workspace, optionally scoped to a project","params":["projectId","limit","offset"]},{"id":"list_wiki_watches","tier":"read","summary":"List the pages the calling user is currently watching","params":[]},{"id":"mark_wiki_notifications_read","tier":"write","summary":"Mark wiki notifications as read, by id, or all","params":["ids","all"]},{"id":"patch_wiki_page","tier":"write","summary":"Section-addressed patch operations on a wiki page's markdown, by id or slug","params":["id","slug","op","heading","text","content","values","baseRevisionId","summary"]},{"id":"purge_wiki_trash","tier":"destructive","summary":"Permanently remove every wiki page in the workspace that's been trashed for at least 30 days","params":[]},{"id":"save_wiki_draft","tier":"write","summary":"Save (upsert) the calling user's draft for a wiki page by id or slug","params":["slug","title","content","baseRevisionId"]},{"id":"search_wiki","tier":"read","summary":"Full-text search over wiki pages (FTS5, BM25-ranked, title weighted above body)","params":["query","limit","offset","cursor","projectId","updatedSince","type","tags","status","includeWorkspacePages"]},{"id":"undelete_wiki_page","tier":"write","summary":"Restore a trashed wiki page by ID (not slug","params":["id"]},{"id":"unwatch_wiki_page","tier":"write","summary":"Stop watching a wiki page by id or slug (a no-op if not currently watched)","params":["slug"]},{"id":"update_wiki_page","tier":"write","summary":"Update a wiki page by id or slug (saves a revision when content changes)","params":["id","slug","title","content","parentId","newSlug","baseRevisionId","summary"]},{"id":"verify_wiki_page","tier":"write","summary":"Stamp a wiki page as freshly verified","params":["slug"]},{"id":"watch_wiki_page","tier":"write","summary":"Watch a wiki page by id or slug","params":["slug","subtree"]},{"id":"wiki_tree","tier":"read","summary":"Get the wiki page hierarchy as a nested tree, optionally filtered by project","params":["projectId","includeWorkspacePages"]}]},"workflow":{"keywords":["process","definition of ready","state machine","gates","wip limits","rules"],"ops":[{"id":"get_workflow","tier":"read","summary":"Fetch the canonical agent workflow spec","params":["ifVersion"]}]},"workspaces":{"keywords":["workspace","organisation","tenant","member","invite","team","brand"],"ops":[{"id":"create_workspace","tier":"write","summary":"Create a new workspace and add the caller as owner","params":["name","slug"]},{"id":"delete_workspace","tier":"destructive","summary":"Permanently delete a workspace","params":["workspaceSlug"]},{"id":"get_workspace_brand","tier":"read","summary":"Get the current workspace's white-label branding overrides (display name, accent colors, logo, font)","params":[]},{"id":"invite_member","tier":"write","summary":"Invite a user to the workspace by email","params":["email","role"]},{"id":"list_members","tier":"read","summary":"List all members of the current workspace with their roles","params":[]},{"id":"list_workspaces","tier":"read","summary":"List all workspaces the authenticated user belongs to, with their role in each","params":[]},{"id":"remove_member","tier":"destructive","summary":"Remove a member from the workspace","params":["userId"]},{"id":"update_member_role","tier":"write","summary":"Change a workspace member's role","params":["role","userId"]},{"id":"update_workspace","tier":"write","summary":"Rename the current workspace","params":["name"]},{"id":"update_workspace_brand","tier":"write","summary":"Update the current workspace's white-label branding overrides","params":["displayName","accent","onAccent","fontFamily","fontUrl"]}]}}}
+diff --git a/apps/web/src/islands/IssueDetail.test.tsx b/apps/web/src/islands/IssueDetail.test.tsx
+index d5fc0ee..601d7ee 100644
+--- a/apps/web/src/islands/IssueDetail.test.tsx
++++ b/apps/web/src/islands/IssueDetail.test.tsx
+@@ -836,3 +836,149 @@ describe("epic children", () => {
+ 		expect((await screen.findAllByText("Paged child 2")).length).toBeGreaterThan(0);
+ 	});
+ });
++
++// ─── Delete button + Sprint field ────────────────────────────────────────────
++
++describe("IssueDetail — delete button and sprint assignment", () => {
++	const SPRINTS = [
++		{ id: "sp-1", name: "Sprint 1", status: "active" },
++		{ id: "sp-2", name: "Sprint 2", status: "planned" },
++	];
++
++	function setupDetailFetch(
++		issueData: IssueFixture & { project_id?: string | null; sprint_id?: string | null },
++		sprints: typeof SPRINTS = SPRINTS
++	) {
++		const fetchMock = vi.fn().mockImplementation((url: string, opts?: RequestInit) => {
++			const u = String(url);
++			const respond = (body: unknown) =>
++				Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
++			if (u.includes("/api/sprints")) return respond({ items: sprints });
++			if (u.includes("/comments") || u.includes("/links")) return respond([]);
++			if (u.includes("task-statuses") || u.includes("task-types")) return respond([]);
++			if (u.includes("?parentId=")) return respond({ items: [] });
++			if (opts?.method === "DELETE" || opts?.method === "PATCH") return respond({});
++			return respond(issueData);
++		});
++		vi.stubGlobal("fetch", fetchMock);
++		return fetchMock;
++	}
++
++	it("shows a Delete button next to Share", async () => {
++		setupDetailFetch(PLAIN_ISSUE_DATA);
++		render(<IssueDetail issueId="plain-1" />);
++
++		await screen.findByText("Plain Task");
++		expect(screen.getByRole("button", { name: "Share" })).toBeTruthy();
++		expect(screen.getByRole("button", { name: "Delete" })).toBeTruthy();
++	});
++
++	it("DELETEs the issue and navigates back to the project's issues after confirm", async () => {
++		const fetchMock = setupDetailFetch(PLAIN_ISSUE_DATA);
++		const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
++		const originalLocation = window.location;
++		Object.defineProperty(window, "location", {
++			value: { ...originalLocation, href: "" },
++			writable: true,
++		});
++		try {
++			render(<IssueDetail issueId="plain-1" />);
++			await screen.findByText("Plain Task");
++
++			fireEvent.click(screen.getByRole("button", { name: "Delete" }));
++
++			await waitFor(() => {
++				const deleteCall = (fetchMock.mock.calls as [string, RequestInit][]).find(
++					([, opts]) => opts?.method === "DELETE"
++				);
++				expect(deleteCall).toBeDefined();
++				expect(deleteCall?.[0]).toContain("/api/issues/plain-1");
++			});
++			// The redirect happens after the DELETE resolves, so it needs its own wait.
++			await waitFor(() => expect(window.location.href).toBe("/issues?project=PROJ"));
++			expect(confirmSpy).toHaveBeenCalled();
++		} finally {
++			confirmSpy.mockRestore();
++			Object.defineProperty(window, "location", { value: originalLocation, writable: true });
++		}
++	});
++
++	it("does not DELETE the issue when the confirm is dismissed", async () => {
++		const fetchMock = setupDetailFetch(PLAIN_ISSUE_DATA);
++		const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
++		try {
++			render(<IssueDetail issueId="plain-1" />);
++			await screen.findByText("Plain Task");
++
++			fireEvent.click(screen.getByRole("button", { name: "Delete" }));
++
++			await waitFor(() => expect(confirmSpy).toHaveBeenCalled());
++			expect(
++				(fetchMock.mock.calls as [string, RequestInit][]).some(
++					([, opts]) => opts?.method === "DELETE"
++				)
++			).toBe(false);
++			expect(screen.getByText("Plain Task")).toBeTruthy();
++		} finally {
++			confirmSpy.mockRestore();
++		}
++	});
++
++	it("shows the Sprint field with the project's sprints and the issue's current sprint", async () => {
++		setupDetailFetch({ ...PLAIN_ISSUE_DATA, project_id: "proj-1", sprint_id: "sp-1" });
++		render(<IssueDetail issueId="plain-1" />);
++
++		const trigger = await screen.findByRole("combobox", { name: "Change sprint" });
++		expect(trigger.textContent).toContain("Sprint 1");
++	});
++
++	it("PATCHes sprintId when a different sprint is chosen", async () => {
++		const fetchMock = setupDetailFetch({
++			...PLAIN_ISSUE_DATA,
++			project_id: "proj-1",
++			sprint_id: null,
++		});
++		render(<IssueDetail issueId="plain-1" />);
++
++		const trigger = await screen.findByRole("combobox", { name: "Change sprint" });
++		fireEvent.click(trigger);
++		fireEvent.click(await screen.findByRole("option", { name: "Sprint 2" }));
++
++		await waitFor(() => {
++			const patchCall = (fetchMock.mock.calls as [string, RequestInit][]).find(
++				([, opts]) => opts?.method === "PATCH"
++			);
++			expect(patchCall).toBeDefined();
++			expect(JSON.parse(String(patchCall?.[1]?.body)).sprintId).toBe("sp-2");
++		});
++	});
++
++	it("PATCHes sprintId null when 'No sprint' is chosen", async () => {
++		const fetchMock = setupDetailFetch({
++			...PLAIN_ISSUE_DATA,
++			project_id: "proj-1",
++			sprint_id: "sp-1",
++		});
++		render(<IssueDetail issueId="plain-1" />);
++
++		const trigger = await screen.findByRole("combobox", { name: "Change sprint" });
++		fireEvent.click(trigger);
++		fireEvent.click(await screen.findByRole("option", { name: "No sprint" }));
++
++		await waitFor(() => {
++			const patchCall = (fetchMock.mock.calls as [string, RequestInit][]).find(
++				([, opts]) => opts?.method === "PATCH"
++			);
++			expect(patchCall).toBeDefined();
++			expect(JSON.parse(String(patchCall?.[1]?.body)).sprintId).toBeNull();
++		});
++	});
++
++	it("shows a dash for Sprint when the project has no sprints", async () => {
++		setupDetailFetch({ ...PLAIN_ISSUE_DATA, project_id: "proj-1" }, []);
++		render(<IssueDetail issueId="plain-1" />);
++
++		await screen.findByText("Plain Task");
++		expect(screen.queryByRole("combobox", { name: "Change sprint" })).toBeNull();
++	});
++});
+diff --git a/apps/web/src/islands/IssueDetail.tsx b/apps/web/src/islands/IssueDetail.tsx
+index 9944387..882681e 100644
+--- a/apps/web/src/islands/IssueDetail.tsx
++++ b/apps/web/src/islands/IssueDetail.tsx
+@@ -9,6 +9,7 @@ import {
+ 	BodySection,
+ 	ChildIssuesSection,
+ 	CommentsSection,
++	DeleteIssueButton,
+ 	ParentBadge,
+ 	RefChip,
+ 	RelationsSection,
+@@ -22,6 +23,7 @@ import type {
+ 	IssueData,
+ 	IssueLink,
+ 	Member,
++	SprintOption,
+ 	TaskStatus,
+ 	TaskType,
+ } from "./issue-detail-helpers";
+@@ -133,6 +135,40 @@ function useBackHref() {
+ 	return backHref;
+ }
+ 
++/**
++ * The issue's project's sprints, for the sidebar Sprint selector. Same source
++ * as the issue list's sprint filter (GET /api/sprints?projectId=…). A failed
++ * fetch leaves the list empty and the field a dash, never an error.
++ */
++function useIssueSprints(issue: IssueData | null, workspaceSlug: string | undefined) {
++	const [sprints, setSprints] = useState<SprintOption[]>([]);
++	const projectId = issue?.project_id ?? null;
++
++	useEffect(() => {
++		if (!projectId) {
++			setSprints([]);
++			return;
++		}
++		let cancelled = false;
++		(async () => {
++			try {
++				const data = await apiFetch<{ items: SprintOption[] }>(
++					`/api/sprints?projectId=${encodeURIComponent(projectId)}`,
++					{ workspaceSlug }
++				);
++				if (!cancelled && Array.isArray(data?.items)) setSprints(data.items);
++			} catch {
++				// non-fatal — the Sprint field simply stays a dash
++			}
++		})();
++		return () => {
++			cancelled = true;
++		};
++	}, [projectId, workspaceSlug]);
++
++	return sprints;
++}
++
+ function useIssueLinks(readKey: string, workspaceSlug: string | undefined) {
+ 	const [links, setLinks] = useState<IssueLink[]>([]);
+ 	const [fetchingLinks, setFetchingLinks] = useState(false);
+@@ -379,6 +415,7 @@ function useIssueMutations(
+ 	const [updatingStatus, setUpdatingStatus] = useState(false);
+ 	const [updatingPriority, setUpdatingPriority] = useState(false);
+ 	const [updatingAssignee, setUpdatingAssignee] = useState(false);
++	const [updatingSprint, setUpdatingSprint] = useState(false);
+ 	const [updatingType, setUpdatingType] = useState(false);
+ 	const [typeChangeError, setTypeChangeError] = useState<string | null>(null);
+ 
+@@ -494,15 +531,36 @@ function useIssueMutations(
+ 		}
+ 	}
+ 
++	async function changeSprint(sprintId: string) {
++		if (!issue) return;
++
++		setIssue((prev) => (prev ? { ...prev, sprint_id: sprintId || null } : prev));
++
++		setUpdatingSprint(true);
++		try {
++			await apiFetch(`/api/issues/${issueId}`, {
++				workspaceSlug,
++				method: "PATCH",
++				body: { sprintId: sprintId || null },
++			});
++		} catch {
++			await fetchIssue();
++		} finally {
++			setUpdatingSprint(false);
++		}
++	}
++
+ 	return {
+ 		updatingStatus,
+ 		updatingPriority,
+ 		updatingAssignee,
++		updatingSprint,
+ 		updatingType,
+ 		typeChangeError,
+ 		changeStatus,
+ 		changePriority,
+ 		changeAssignee,
++		changeSprint,
+ 		changeType,
+ 	};
+ }
+@@ -548,14 +606,17 @@ function IssueDetailView(
+ 		statuses: TaskStatus[];
+ 		taskTypes: TaskType[];
+ 		members: Member[];
++		sprints: SprintOption[];
+ 		updatingStatus: boolean;
+ 		updatingPriority: boolean;
+ 		updatingAssignee: boolean;
++		updatingSprint: boolean;
+ 		updatingType: boolean;
+ 		typeChangeError: string | null;
+ 		changeStatus: (statusId: string) => void;
+ 		changePriority: (priority: string) => void;
+ 		changeAssignee: (assigneeId: string) => void;
++		changeSprint: (sprintId: string) => void;
+ 		changeType: (typeId: string) => void;
+ 		fetchIssue: () => Promise<void>;
+ 	}>
+@@ -585,6 +646,12 @@ function IssueDetailView(
+ 				<div class="flex items-center gap-2 mb-3 flex-wrap">
+ 					<RefChip issueRef={props.issueRef} copyUrl={props.copyUrl} />
+ 					<ShareButton issueId={issueId} workspaceSlug={workspaceSlug} />
++					<DeleteIssueButton
++						issueId={issueId}
++						workspaceSlug={workspaceSlug}
++						backHref={props.backHref}
++						projectKey={issue.project_key}
++					/>
+ 					{issue.type_name && (
+ 						<span
+ 							class="inline-flex items-center px-2 py-[0.125rem] rounded bg-surface border
+@@ -618,14 +685,17 @@ function IssueDetailView(
+ 						statuses={props.statuses}
+ 						taskTypes={props.taskTypes}
+ 						members={props.members}
++						sprints={props.sprints}
+ 						updatingStatus={props.updatingStatus}
+ 						updatingPriority={props.updatingPriority}
+ 						updatingAssignee={props.updatingAssignee}
++						updatingSprint={props.updatingSprint}
+ 						updatingType={props.updatingType}
+ 						typeChangeError={props.typeChangeError}
+ 						changeStatus={props.changeStatus}
+ 						changePriority={props.changePriority}
+ 						changeAssignee={props.changeAssignee}
++						changeSprint={props.changeSprint}
+ 						changeType={props.changeType}
+ 						fetchIssue={props.fetchIssue}
+ 					/>
+@@ -710,15 +780,19 @@ export default function IssueDetail({
+ 
+ 	const { parentEpic, childIssues } = useEpicRelations(issue, workspaceSlug);
+ 
++	const sprints = useIssueSprints(issue, workspaceSlug);
++
+ 	const {
+ 		updatingStatus,
+ 		updatingPriority,
+ 		updatingAssignee,
++		updatingSprint,
+ 		updatingType,
+ 		typeChangeError,
+ 		changeStatus,
+ 		changePriority,
+ 		changeAssignee,
++		changeSprint,
+ 		changeType,
+ 	} = useIssueMutations({
+ 		issue,
+@@ -782,14 +856,17 @@ export default function IssueDetail({
+ 			statuses={statuses}
+ 			taskTypes={taskTypes}
+ 			members={members}
++			sprints={sprints}
+ 			updatingStatus={updatingStatus}
+ 			updatingPriority={updatingPriority}
+ 			updatingAssignee={updatingAssignee}
++			updatingSprint={updatingSprint}
+ 			updatingType={updatingType}
+ 			typeChangeError={typeChangeError}
+ 			changeStatus={changeStatus}
+ 			changePriority={changePriority}
+ 			changeAssignee={changeAssignee}
++			changeSprint={changeSprint}
+ 			changeType={changeType}
+ 			fetchIssue={fetchIssue}
+ 		/>
+diff --git a/apps/web/src/islands/IssueDetailParts.tsx b/apps/web/src/islands/IssueDetailParts.tsx
+index d48f6ce..9546d06 100644
+--- a/apps/web/src/islands/IssueDetailParts.tsx
++++ b/apps/web/src/islands/IssueDetailParts.tsx
+@@ -14,6 +14,7 @@ import type {
+ 	IssueData,
+ 	IssueLink,
+ 	Member,
++	SprintOption,
+ 	TaskStatus,
+ 	TaskType,
+ } from "./issue-detail-helpers";
+@@ -216,6 +217,67 @@ export function ShareButton({
+ 	);
+ }
+ 
++/**
++ * Deletes the issue after a confirm, then returns to the list it came from
++ * (the referrer list, else this project's issues). The service owns the
++ * cleanup (FTS mirror, labels, comments, links, attachments); the button is
++ * the only part the UI was missing.
++ */
++export function DeleteIssueButton({
++	issueId,
++	workspaceSlug,
++	backHref,
++	projectKey,
++}: {
++	issueId: string;
++	workspaceSlug?: string;
++	backHref: string | null;
++	projectKey: string | null;
++}) {
++	const [deleting, setDeleting] = useState(false);
++	const [deleteError, setDeleteError] = useState<string | null>(null);
++
++	async function doDeleteIssue() {
++		if (!window.confirm("Delete this issue? This cannot be undone.")) return;
++		setDeleting(true);
++		setDeleteError(null);
++		try {
++			await apiFetch(`/api/issues/${issueId}`, {
++				workspaceSlug,
++				method: "DELETE",
++			});
++			window.location.href =
++				backHref ?? `/issues${projectKey ? `?project=${encodeURIComponent(projectKey)}` : ""}`;
++		} catch (e) {
++			setDeleteError(`Delete failed: ${String(e)}`);
++		} finally {
++			setDeleting(false);
++		}
++	}
++
++	return (
++		<div class="relative">
++			<Button
++				onClick={doDeleteIssue}
++				disabled={deleting}
++				variant="danger"
++				size="sm"
++				title="Delete issue"
++			>
++				{deleting ? "…" : "Delete"}
++			</Button>
++			{deleteError && (
++				<p
++					role="alert"
++					class="absolute left-0 top-full mt-1 z-50 bg-bg border border-border rounded-md shadow-elevation-sm p-3 w-72 text-xs text-danger-text"
++				>
++					{deleteError}
++				</p>
++			)}
++		</div>
++	);
++}
++
+ export function ParentBadge({ parentEpic }: { parentEpic: IssueData | null }) {
+ 	if (!parentEpic) return null;
+ 	const isEpic = parentEpic.type_key === "epic";
+@@ -2021,14 +2083,17 @@ export function SidebarPanel({
+ 	statuses,
+ 	taskTypes,
+ 	members,
++	sprints,
+ 	updatingStatus,
+ 	updatingPriority,
+ 	updatingAssignee,
++	updatingSprint,
+ 	updatingType,
+ 	typeChangeError,
+ 	changeStatus,
+ 	changePriority,
+ 	changeAssignee,
++	changeSprint,
+ 	changeType,
+ 	fetchIssue,
+ }: {
+@@ -2038,14 +2103,17 @@ export function SidebarPanel({
+ 	statuses: TaskStatus[];
+ 	taskTypes: TaskType[];
+ 	members: Member[];
++	sprints: SprintOption[];
+ 	updatingStatus: boolean;
+ 	updatingPriority: boolean;
+ 	updatingAssignee: boolean;
++	updatingSprint: boolean;
+ 	updatingType: boolean;
+ 	typeChangeError: string | null;
+ 	changeStatus: (statusId: string) => void;
+ 	changePriority: (priority: string) => void;
+ 	changeAssignee: (assigneeId: string) => void;
++	changeSprint: (sprintId: string) => void;
+ 	changeType: (typeId: string) => void;
+ 	fetchIssue: () => Promise<void>;
+ }) {
+@@ -2110,6 +2178,24 @@ export function SidebarPanel({
+ 					)}
+ 				</SidebarField>
+ 
++				<SidebarField label="Sprint">
++					{sprints.length > 0 ? (
++						<Select
++							ariaLabel="Change sprint"
++							value={issue.sprint_id ?? ""}
++							disabled={updatingSprint}
++							compact
++							onChange={changeSprint}
++							options={[
++								{ value: "", label: "No sprint" },
++								...sprints.map((s) => ({ value: s.id, label: s.name })),
++							]}
++						/>
++					) : (
++						<span class="text-sm text-text-base">—</span>
++					)}
++				</SidebarField>
++
+ 				<SidebarField label="Points">
+ 					<PointsField
+ 						issueId={issueId}
 diff --git a/apps/web/src/islands/IssueList-helpers.ts b/apps/web/src/islands/IssueList-helpers.ts
-index ec81cfa..3cb0e09 100644
+index ec81cfa..c233015 100644
 --- a/apps/web/src/islands/IssueList-helpers.ts
 +++ b/apps/web/src/islands/IssueList-helpers.ts
-@@ -140,6 +140,7 @@ export interface CreateIssueInput {
+@@ -140,6 +140,8 @@ export interface CreateIssueInput {
  	createPriority: string;
  	createStatusId: string;
  	createTypeId: string;
 +	createAssigneeId: string;
++	createSprintId: string;
  }
  
  export function buildCreateIssuePayload(input: CreateIssueInput): Record<string, unknown> {
-@@ -150,6 +151,7 @@ export function buildCreateIssuePayload(input: CreateIssueInput): Record<string,
+@@ -150,6 +152,8 @@ export function buildCreateIssuePayload(input: CreateIssueInput): Record<string,
  		priority: input.createPriority,
  		statusId: input.createStatusId || undefined,
  		typeId: input.createTypeId || undefined,
 +		assigneeId: input.createAssigneeId || undefined,
++		sprintId: input.createSprintId || undefined,
  	};
  }
  
-@@ -168,19 +170,23 @@ export function buildOptimisticIssue(
+@@ -168,19 +172,23 @@ export function buildOptimisticIssue(
  		projects: ProjectLookup[];
  		statuses: StatusLookup[];
  		taskTypes: TaskTypeLookup[];
@@ -232,8 +1711,17 @@ index ec81cfa..3cb0e09 100644
  		parent_id: null,
  		project_id: input.createProjectId,
  		project_key: proj?.key ?? null,
+@@ -191,7 +199,7 @@ export function buildOptimisticIssue(
+ 		status_key: chosenStatus?.key ?? "backlog",
+ 		status_name: chosenStatus?.name ?? "Backlog",
+ 		status_category: chosenStatus?.category ?? "todo",
+-		sprint_id: null,
++		sprint_id: input.createSprintId || null,
+ 		updated_at: now,
+ 		created_at: now,
+ 		customFields: [],
 diff --git a/apps/web/src/islands/ProjectLanding.test.tsx b/apps/web/src/islands/ProjectLanding.test.tsx
-index e736ec2..9212a11 100644
+index e736ec2..b95cc44 100644
 --- a/apps/web/src/islands/ProjectLanding.test.tsx
 +++ b/apps/web/src/islands/ProjectLanding.test.tsx
 @@ -15,6 +15,7 @@ const PROJECT = {
@@ -244,7 +1732,7 @@ index e736ec2..9212a11 100644
  	archivedAt: null,
  	workspaceId: "w1",
  	createdAt: 0,
-@@ -242,4 +243,63 @@ describe("ProjectLanding — public read-only demo viewer (PROJ-580)", () => {
+@@ -242,4 +243,88 @@ describe("ProjectLanding — public read-only demo viewer (PROJ-580)", () => {
  		expect(await screen.findByRole("button", { name: "Archive" })).toBeTruthy();
  		expect(screen.getByLabelText("Edit project description")).toBeTruthy();
  	});
@@ -255,10 +1743,13 @@ index e736ec2..9212a11 100644
 +		render(<ProjectLanding />);
 +		await screen.findByText("An issue tracker.");
 +
++		// The picker lives in the settings modal, and the public viewer gets no
++		// Settings button — so there is no way to reach it.
++		expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
 +		expect(screen.queryByLabelText("Project colour")).toBeNull();
 +	});
 +
-+	it("sets the project colour from the picker and tints the key badge", async () => {
++	it("sets the project colour from the picker in the settings modal and tints the key badge", async () => {
 +		history.replaceState(null, "", "?id=p1");
 +		const fetchMock = mockFetchProject(
 +			[],
@@ -270,6 +1761,12 @@ index e736ec2..9212a11 100644
 +		);
 +		render(<ProjectLanding />);
 +		await screen.findByRole("heading", { name: "Projektor" });
++
++		// The picker is no longer next to the description — it lives in the
++		// settings modal.
++		expect(screen.queryByLabelText("Project colour")).toBeNull();
++		fireEvent.click(screen.getByRole("button", { name: "Settings" }));
++		expect(await screen.findByLabelText("Project colour")).toBeTruthy();
 +
 +		fireEvent.click(screen.getByRole("button", { name: "Set colour Blue" }));
 +		await vi.waitFor(() =>
@@ -283,7 +1780,7 @@ index e736ec2..9212a11 100644
 +		expect(patch).toBeTruthy();
 +	});
 +
-+	it("clears the project colour from the picker", async () => {
++	it("clears the project colour from the picker in the settings modal", async () => {
 +		history.replaceState(null, "", "?id=p1");
 +		const coloured = { ...PROJECT, color: "#e5484d" };
 +		const fetchMock = mockFetchProject(
@@ -298,7 +1795,8 @@ index e736ec2..9212a11 100644
 +		await screen.findByRole("heading", { name: "Projektor" });
 +		expect(screen.getByText("PROJ").style.borderColor).toBe("rgb(229, 72, 77)");
 +
-+		fireEvent.click(screen.getByRole("button", { name: "None" }));
++		fireEvent.click(screen.getByRole("button", { name: "Settings" }));
++		fireEvent.click(await screen.findByRole("button", { name: "None" }));
 +		await vi.waitFor(() => expect(screen.getByText("PROJ").style.borderColor).toBe(""));
 +		const patch = fetchMock.mock.calls.find(
 +			([, opts]) =>
@@ -307,12 +1805,32 @@ index e736ec2..9212a11 100644
 +		);
 +		expect(patch).toBeTruthy();
 +	});
++
++	it("opens the settings modal from the header Settings button and closes it with Done", async () => {
++		history.replaceState(null, "", "?id=p1");
++		mockFetchProject();
++		render(<ProjectLanding />);
++		await screen.findByRole("heading", { name: "Projektor" });
++
++		fireEvent.click(screen.getByRole("button", { name: "Settings" }));
++		expect(await screen.findByRole("dialog", { name: "Settings for Projektor" })).toBeTruthy();
++
++		fireEvent.click(screen.getByRole("button", { name: "Done" }));
++		await vi.waitFor(() =>
++			expect(screen.queryByRole("dialog", { name: "Settings for Projektor" })).toBeNull()
++		);
++	});
  });
 diff --git a/apps/web/src/islands/ProjectLanding.tsx b/apps/web/src/islands/ProjectLanding.tsx
-index 74d03b6..eec0ea9 100644
+index 74d03b6..873c7f8 100644
 --- a/apps/web/src/islands/ProjectLanding.tsx
 +++ b/apps/web/src/islands/ProjectLanding.tsx
-@@ -9,6 +9,7 @@ import {
+@@ -5,13 +5,16 @@ import {
+ 	ensureProjectResolved,
+ 	type ProjectSummary,
+ 	projectReady,
++	projectsList,
+ 	projectError as storeProjectError,
  } from "../lib/project-context";
  import { statusDisplayName } from "../lib/status";
  import { apiFetch } from "../utils/api-client";
@@ -320,7 +1838,11 @@ index 74d03b6..eec0ea9 100644
  import { usePublicViewer } from "../utils/public-viewer";
  import ProjectFlowCharts from "./ProjectFlowCharts";
  import { Button } from "./ui/Button";
-@@ -19,6 +20,8 @@ interface Project {
++import { useModalFocus } from "./ui/Dialog";
+ 
+ interface Project {
+ 	id: string;
+@@ -19,6 +22,8 @@ interface Project {
  	key: string;
  	slug: string | null;
  	description: string | null;
@@ -329,7 +1851,7 @@ index 74d03b6..eec0ea9 100644
  	archivedAt: number | null;
  	workspaceId: string;
  	createdAt: number;
-@@ -162,6 +165,89 @@ function useDescriptionEditing(
+@@ -162,6 +167,147 @@ function useDescriptionEditing(
  	};
  }
  
@@ -363,7 +1885,8 @@ index 74d03b6..eec0ea9 100644
 +	return { saving, saveError, saveColor };
 +}
 +
-+/** Preset swatch row + "None" (clear). Shown only to editors, next to the description. */
++/** Preset swatch row + "None" (clear). Lives in the project settings modal — the
++ * only place a project's colour is set. */
 +function ProjectColorPicker({
 +	color,
 +	saving,
@@ -416,10 +1939,67 @@ index 74d03b6..eec0ea9 100644
 +	);
 +}
 +
++/**
++ * Project settings modal. For now it holds only the colour picker — the one
++ * place a project's colour is set. Same dialog shell as the New issue modal
++ * (backdrop click + Escape to close, focus trapped while open).
++ */
++function ProjectSettingsModal({
++	project,
++	colorSaving,
++	colorSaveError,
++	saveColor,
++	onClose,
++}: {
++	project: Project;
++	colorSaving: boolean;
++	colorSaveError: string | null;
++	saveColor: (color: string | null) => void;
++	onClose: () => void;
++}) {
++	const panelRef = useRef<HTMLDivElement>(null);
++	useModalFocus(true, onClose, panelRef);
++	return (
++		// biome-ignore lint/a11y/noStaticElementInteractions: backdrop click-to-close; Escape handles keyboard
++		// biome-ignore lint/a11y/useKeyWithClickEvents: see above
++		<div
++			class="fixed inset-0 z-[120] flex items-start justify-center pt-12 bg-black/40 max-sm:items-end max-sm:pt-0"
++			onClick={(e) => {
++				if (e.target === e.currentTarget) onClose();
++			}}
++		>
++			<div
++				class="bg-bg border border-border rounded-lg w-full max-w-[480px] max-h-[80dvh] mx-4 flex flex-col overflow-hidden max-sm:h-[100dvh] max-sm:max-h-[100dvh] max-sm:rounded-none max-sm:mx-0"
++				ref={panelRef}
++				role="dialog"
++				aria-modal="true"
++				aria-label={`Settings for ${project.name}`}
++			>
++				<h2 class="shrink-0 px-6 pt-6 pb-4 text-lg font-bold text-text-base">
++					{project.name} settings
++				</h2>
++				<div class="flex-1 min-h-0 overflow-y-auto overscroll-contain px-6 pb-6">
++					<ProjectColorPicker
++						color={project.color}
++						saving={colorSaving}
++						saveError={colorSaveError}
++						onPick={saveColor}
++					/>
++				</div>
++				<div class="shrink-0 sticky bottom-0 flex gap-2 border-t border-border bg-bg px-6 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
++					<Button type="button" variant="outline" onClick={onClose}>
++						Done
++					</Button>
++				</div>
++			</div>
++		</div>
++	);
++}
++
  function DescriptionEditor({
  	project,
  	editingDesc,
-@@ -407,6 +493,14 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -407,6 +553,26 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  		setProject((prev) => (prev ? { ...prev, description } : prev))
  	);
  
@@ -427,14 +2007,26 @@ index 74d03b6..eec0ea9 100644
 +		saving: colorSaving,
 +		saveError: colorSaveError,
 +		saveColor,
-+	} = useProjectColor(project, workspaceSlug, (color) =>
-+		setProject((prev) => (prev ? { ...prev, color } : prev))
-+	);
++	} = useProjectColor(project, workspaceSlug, (color) => {
++		setProject((prev) => (prev ? { ...prev, color } : prev));
++		// The header badge (ProjectNav) reads the shared signals, not this
++		// island's local state — sync them so the badge retints immediately.
++		if (project && currentProject.value?.id === project.id) {
++			currentProject.value = { ...currentProject.value, color };
++		}
++		if (project) {
++			projectsList.value = projectsList.value.map((p) =>
++				p.id === project.id ? { ...p, color } : p
++			);
++		}
++	});
++
++	const [showSettings, setShowSettings] = useState(false);
 +
  	const [archiving, setArchiving] = useState(false);
  	const toggleArchived = useCallback(async () => {
  		if (!project || archiving) return;
-@@ -477,7 +571,9 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+@@ -477,18 +643,30 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
  
  				<div class="flex items-center gap-3 mb-2">
  					<h1 class="m-0 text-2xl font-bold text-text-base">{project.name}</h1>
@@ -444,22 +2036,54 @@ index 74d03b6..eec0ea9 100644
 +					</span>
  					{project.archivedAt != null && <span class={KEY_BADGE_CLASS}>Archived</span>}
  					{!isPublicViewer && (
- 						<Button
-@@ -506,6 +602,14 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
- 						onStartEdit={startEditDesc}
- 						canEdit={!isPublicViewer}
- 					/>
-+					{!isPublicViewer && (
-+						<ProjectColorPicker
-+							color={project.color}
-+							saving={colorSaving}
-+							saveError={colorSaveError}
-+							onPick={saveColor}
-+						/>
-+					)}
+-						<Button
+-							type="button"
+-							variant="outline"
+-							size="sm"
+-							onClick={toggleArchived}
+-							disabled={archiving}
+-						>
+-							{project.archivedAt != null ? "Unarchive" : "Archive"}
+-						</Button>
++						<>
++							<Button
++								type="button"
++								variant="outline"
++								size="sm"
++								onClick={() => setShowSettings(true)}
++							>
++								Settings
++							</Button>
++							<Button
++								type="button"
++								variant="outline"
++								size="sm"
++								onClick={toggleArchived}
++								disabled={archiving}
++							>
++								{project.archivedAt != null ? "Unarchive" : "Archive"}
++							</Button>
++						</>
+ 					)}
  				</div>
- 			</header>
  
+@@ -512,6 +690,16 @@ export default function ProjectLanding({ workspaceSlug }: Props) {
+ 			<ProjectFlowCharts workspaceSlug={workspaceSlug} projectId={project.id} />
+ 			<RecentIssuesSection issues={recentIssues} />
+ 			<RecentWikiSection pages={recentWiki} />
++
++			{showSettings && (
++				<ProjectSettingsModal
++					project={project}
++					colorSaving={colorSaving}
++					colorSaveError={colorSaveError}
++					saveColor={saveColor}
++					onClose={() => setShowSettings(false)}
++				/>
++			)}
+ 		</div>
+ 	);
+ }
 diff --git a/apps/web/src/islands/ProjectList.test.tsx b/apps/web/src/islands/ProjectList.test.tsx
 index 092a479..c4e0e9c 100644
 --- a/apps/web/src/islands/ProjectList.test.tsx
@@ -702,6 +2326,360 @@ index 734d95b..231451b 100644
  			</div>
  			<nav
  				ref={containerRef}
+diff --git a/apps/web/src/islands/ResourceLimits.test.tsx b/apps/web/src/islands/ResourceLimits.test.tsx
+new file mode 100644
+index 0000000..7f43e15
+--- /dev/null
++++ b/apps/web/src/islands/ResourceLimits.test.tsx
+@@ -0,0 +1,118 @@
++// ResourceLimits island — mock-fetch tests.
++//
++// The island fetches GET /api/admin/resource-limits once and renders each
++// resource with its measured usage next to its Free-plan limits. Usage the
++// Worker cannot measure is shown as the API's usageNote, never guessed.
++import { render, screen, within } from "@testing-library/preact";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import ResourceLimits from "./ResourceLimits";
++
++const PAYLOAD = {
++	generatedAt: 1764720000,
++	limitsAsOf: "2026-12-02",
++	limitsSources: {
++		workers: "https://developers.cloudflare.com/workers/platform/pricing/",
++		d1: "https://developers.cloudflare.com/d1/platform/pricing/",
++		kv: "https://developers.cloudflare.com/kv/platform/pricing/",
++		r2: "https://developers.cloudflare.com/r2/pricing/",
++	},
++	resources: [
++		{
++			id: "workers",
++			name: "Workers — projektor",
++			binding: null,
++			usage: null,
++			usageNote:
++				"Request and CPU usage are not visible from inside the Worker — Cloudflare reports them in the dashboard, not to the Worker.",
++			limits: [{ label: "Requests", value: "100,000 / day" }],
++		},
++		{
++			id: "d1",
++			name: "D1 — projektor",
++			binding: "DB",
++			usage: {
++				tables: [
++					{ name: "issues", rows: 7 },
++					{ name: "projects", rows: 8 },
++				],
++				totalRows: 15,
++				sizeBytes: 40960,
++			},
++			usageNote: null,
++			limits: [{ label: "Rows read", value: "5,000,000 / day" }],
++		},
++		{
++			id: "kv",
++			name: "Workers KV — projektor",
++			binding: "KV",
++			usage: { keys: 3, truncated: false },
++			usageNote: null,
++			limits: [{ label: "Keys read", value: "100,000 / day" }],
++		},
++		{
++			id: "r2",
++			name: "R2 — projektor-files",
++			binding: "R2",
++			usage: { objects: 2, totalBytes: 2048, truncated: false },
++			usageNote: null,
++			limits: [{ label: "Storage", value: "10 GB-month / month" }],
++		},
++	],
++};
++
++function mockFetch(body: unknown, ok = true, status = 200) {
++	const fetchMock = vi.fn().mockResolvedValue({ ok, status, json: () => Promise.resolve(body) });
++	vi.stubGlobal("fetch", fetchMock);
++	return fetchMock;
++}
++
++afterEach(() => {
++	vi.unstubAllGlobals();
++});
++
++describe("ResourceLimits", () => {
++	it("renders measured usage next to the Free-plan limits for D1, KV and R2", async () => {
++		mockFetch(PAYLOAD);
++		render(<ResourceLimits workspaceSlug="projektor" />);
++
++		const d1 = await screen.findByTestId("resource-d1");
++		expect(within(d1).getByText("15")).toBeTruthy();
++		expect(within(d1).getByText("40.0 KiB")).toBeTruthy();
++		expect(within(d1).getByText("issues")).toBeTruthy();
++		expect(within(d1).getByText("7")).toBeTruthy();
++		expect(within(d1).getByText(/5,000,000 \/ day/)).toBeTruthy();
++
++		const kv = screen.getByTestId("resource-kv");
++		expect(within(kv).getByText("3")).toBeTruthy();
++		expect(within(kv).getByText(/100,000 \/ day/)).toBeTruthy();
++
++		const r2 = screen.getByTestId("resource-r2");
++		expect(within(r2).getByText("2")).toBeTruthy();
++		expect(within(r2).getByText("2.0 KiB")).toBeTruthy();
++		expect(within(r2).getByText(/10 GB-month \/ month/)).toBeTruthy();
++	});
++
++	it("shows the API's usage note where usage is not visible from inside the app", async () => {
++		mockFetch(PAYLOAD);
++		render(<ResourceLimits workspaceSlug="projektor" />);
++
++		const workers = await screen.findByTestId("resource-workers");
++		expect(within(workers).getByText(/not visible from inside the Worker/)).toBeTruthy();
++		expect(within(workers).getByText(/100,000 \/ day/)).toBeTruthy();
++	});
++
++	it("labels the limits as Free-plan limits as of the reported date", async () => {
++		mockFetch(PAYLOAD);
++		render(<ResourceLimits workspaceSlug="projektor" />);
++
++		expect(await screen.findByText(/Free-plan limits as of 2026-12-02/)).toBeTruthy();
++	});
++
++	it("shows an error when the endpoint fails", async () => {
++		mockFetch({ error: { message: "Forbidden" } }, false, 403);
++		render(<ResourceLimits workspaceSlug="projektor" />);
++
++		expect(await screen.findByRole("alert")).toBeTruthy();
++		expect(screen.getByRole("alert").textContent).toMatch(/Failed to load resource limits/);
++	});
++});
+diff --git a/apps/web/src/islands/ResourceLimits.tsx b/apps/web/src/islands/ResourceLimits.tsx
+new file mode 100644
+index 0000000..eb593bb
+--- /dev/null
++++ b/apps/web/src/islands/ResourceLimits.tsx
+@@ -0,0 +1,191 @@
++import { useEffect, useState } from "preact/hooks";
++import { apiFetch } from "../utils/api-client";
++
++interface LimitEntry {
++	label: string;
++	value: string;
++}
++
++interface D1Usage {
++	tables: Array<{ name: string; rows: number }>;
++	totalRows: number;
++	sizeBytes: number | null;
++}
++
++interface KvUsage {
++	keys: number;
++	truncated: boolean;
++}
++
++interface R2Usage {
++	objects: number;
++	totalBytes: number;
++	truncated: boolean;
++}
++
++interface ResourceLimitsResource {
++	id: string;
++	name: string;
++	binding: string | null;
++	usage: D1Usage | KvUsage | R2Usage | null;
++	usageNote: string | null;
++	limits: LimitEntry[];
++}
++
++interface ResourceLimitsResult {
++	generatedAt: number;
++	limitsAsOf: string;
++	limitsSources: Record<string, string>;
++	resources: ResourceLimitsResource[];
++}
++
++function formatBytes(bytes: number): string {
++	if (bytes < 1024) return `${bytes} B`;
++	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
++	if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
++	return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
++}
++
++/**
++ * Measured usage for one resource. D1/KV/R2 are measured live by the Worker;
++ * anything else reports the API's usageNote — usage that is not visible from
++ * inside the app — instead of a guessed number.
++ */
++function ResourceUsage({ resource }: { resource: ResourceLimitsResource }) {
++	if (resource.id === "d1" && resource.usage && "totalRows" in resource.usage) {
++		const usage = resource.usage;
++		return (
++			<div>
++				<p class="m-0 text-sm text-text-base">
++					<strong>{usage.totalRows.toLocaleString()}</strong> rows total
++					{usage.sizeBytes != null && (
++						<>
++							{" · "}
++							<strong>{formatBytes(usage.sizeBytes)}</strong> database size
++						</>
++					)}
++				</p>
++				<details class="mt-2">
++					<summary class="text-sm text-text-muted cursor-pointer">
++						Rows per table ({usage.tables.length})
++					</summary>
++					<table class="mt-2 w-full text-sm border-collapse">
++						<thead>
++							<tr class="text-left text-text-muted">
++								<th class="font-normal pr-4 py-1">Table</th>
++								<th class="font-normal py-1">Rows</th>
++							</tr>
++						</thead>
++						<tbody>
++							{usage.tables.map((t) => (
++								<tr key={t.name} class="border-t border-border">
++									<td class="pr-4 py-1 font-mono text-xs">{t.name}</td>
++									<td class="py-1">{t.rows.toLocaleString()}</td>
++								</tr>
++							))}
++						</tbody>
++					</table>
++				</details>
++			</div>
++		);
++	}
++	if (resource.id === "kv" && resource.usage && "keys" in resource.usage) {
++		const usage = resource.usage;
++		return (
++			<p class="m-0 text-sm text-text-base">
++				<strong>{usage.keys.toLocaleString()}</strong> keys
++				{usage.truncated && " (more than 1,000 — count capped at one list call)"}
++			</p>
++		);
++	}
++	if (resource.id === "r2" && resource.usage && "objects" in resource.usage) {
++		const usage = resource.usage;
++		return (
++			<p class="m-0 text-sm text-text-base">
++				<strong>{usage.objects.toLocaleString()}</strong> objects ·{" "}
++				<strong>{formatBytes(usage.totalBytes)}</strong> total
++				{usage.truncated && " (more than 1,000 — count capped at one list call)"}
++			</p>
++		);
++	}
++	return (
++		<p class="m-0 text-sm text-text-muted">
++			{resource.usageNote ?? "Usage is not visible from inside the app."}
++		</p>
++	);
++}
++
++export default function ResourceLimits({ workspaceSlug }: { workspaceSlug?: string }) {
++	const [data, setData] = useState<ResourceLimitsResult | null>(null);
++	const [error, setError] = useState<string | null>(null);
++
++	useEffect(() => {
++		let cancelled = false;
++		(async () => {
++			try {
++				const result = await apiFetch<ResourceLimitsResult>("/api/admin/resource-limits", {
++					workspaceSlug,
++				});
++				if (!cancelled) setData(result);
++			} catch (e) {
++				if (!cancelled) setError(String(e));
++			}
++		})();
++		return () => {
++			cancelled = true;
++		};
++	}, [workspaceSlug]);
++
++	if (error)
++		return (
++			<p role="alert" class="text-danger-text">
++				Failed to load resource limits: {error}
++			</p>
++		);
++	if (!data) return <p aria-live="polite">Loading…</p>;
++
++	return (
++		<div data-testid="resource-limits">
++			{data.resources.map((resource) => (
++				<section
++					key={resource.id}
++					data-testid={`resource-${resource.id}`}
++					class="mb-6 border border-border rounded-lg bg-surface p-4"
++				>
++					<h2 class="m-0 mb-1 text-base font-bold text-text-base">
++						{resource.name}
++						{resource.binding && (
++							<code class="ml-2 text-xs font-normal text-text-muted">{resource.binding}</code>
++						)}
++					</h2>
++					<ResourceUsage resource={resource} />
++					<ul class="m-0 mt-3 pl-5 text-sm text-text-base">
++						{resource.limits.map((limit) => (
++							<li key={limit.label}>
++								<span class="text-text-muted">{limit.label}:</span> {limit.value}
++							</li>
++						))}
++					</ul>
++					{data.limitsSources[resource.id] && (
++						<p class="m-0 mt-2 text-xs text-text-muted">
++							Source:{" "}
++							<a
++								href={data.limitsSources[resource.id]}
++								target="_blank"
++								rel="noreferrer"
++								class="text-text-muted"
++							>
++								Cloudflare docs
++							</a>
++						</p>
++					)}
++				</section>
++			))}
++			<p class="text-xs text-text-muted">
++				Free-plan limits as of {data.limitsAsOf}. Usage measured live at{" "}
++				{new Date(data.generatedAt * 1000).toLocaleString()}; limits are Cloudflare's published
++				Free-plan numbers, not live quotas.
++			</p>
++		</div>
++	);
++}
+diff --git a/apps/web/src/islands/issue-detail-helpers.ts b/apps/web/src/islands/issue-detail-helpers.ts
+index 48f4308..41ffd0e 100644
+--- a/apps/web/src/islands/issue-detail-helpers.ts
++++ b/apps/web/src/islands/issue-detail-helpers.ts
+@@ -34,6 +34,7 @@ export interface IssueData {
+ 	assignee_id: string | null;
+ 	assignee_name: string | null;
+ 	parent_id: string | null;
++	project_id?: string | null;
+ 	project_key: string | null;
+ 	project_name: string | null;
+ 	type_id: string | null;
+@@ -43,12 +44,20 @@ export interface IssueData {
+ 	status_key: string | null;
+ 	status_name: string | null;
+ 	status_category: string | null;
++	sprint_id?: string | null;
+ 	created_at: number;
+ 	updated_at: number;
+ 	customFields: CustomFieldValue[];
+ 	rollup?: { total: number; done: number; remaining: number; byStatus: Record<string, number> };
+ }
+ 
++/** A sprint option for the issue Sprint selector (id + name + status). */
++export interface SprintOption {
++	id: string;
++	name: string;
++	status: string;
++}
++
+ export interface Comment {
+ 	id: string;
+ 	body: string;
 diff --git a/apps/web/src/islands/issue-list/BacklogView.tsx b/apps/web/src/islands/issue-list/BacklogView.tsx
 index 65282c7..974cc12 100644
 --- a/apps/web/src/islands/issue-list/BacklogView.tsx
@@ -1074,7 +3052,7 @@ index 7bd3fd8..bdf2278 100644
  											dragIssueId={dragIssueId}
  											setDragIssueId={setDragIssueId}
 diff --git a/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx b/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx
-index afa7fad..2ac3928 100644
+index afa7fad..8376f41 100644
 --- a/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx
 +++ b/apps/web/src/islands/issue-list/CreateIssueModal.test.tsx
 @@ -9,7 +9,7 @@ import type { Issue, TaskStatus } from "../board-utils";
@@ -1164,39 +3142,124 @@ index afa7fad..2ac3928 100644
  describe("defaultStatusLabel", () => {
  	it("names the workspace's default status", () => {
  		expect(
+@@ -157,3 +219,78 @@ describe("defaultStatusLabel", () => {
+ 		expect(defaultStatusLabel([])).toBe("Default");
+ 	});
+ });
++
++const SPRINTS = [
++	{ id: "sp-1", name: "Sprint 1", status: "active" },
++	{ id: "sp-2", name: "Sprint 2", status: "planned" },
++];
++
++function SprintHarness({ sprints }: { sprints: typeof SPRINTS }) {
++	const [, setIssues] = useState<Issue[]>([]);
++	const modal = useCreateIssueModal({
++		filterProject: "",
++		projects: TWO_PROJECTS,
++		statuses: STATUSES,
++		taskTypes: TASK_TYPES,
++		setIssues,
++	});
++	const [sprintId, setSprintId] = useState("");
++	useEffect(() => {
++		modal.openCreateModal();
++	}, []);
++	return (
++		<CreateIssueModal
++			{...modal}
++			projects={TWO_PROJECTS}
++			taskTypes={TASK_TYPES}
++			statuses={STATUSES}
++			createSprintId={sprintId}
++			setCreateSprintId={setSprintId}
++			sprints={sprints}
++		/>
++	);
++}
++
++// Sprint at creation: the field shows only when the selected project has
++// sprints, offers No sprint plus one option per sprint, and follows the same
++// caption rule as the other Select fields (PROJ-566).
++describe("CreateIssueModal — Sprint field", () => {
++	it("renders the Sprint label as a caption with no implicit control", () => {
++		render(<SprintHarness sprints={SPRINTS} />);
++		const label = screen.getByText("Sprint", { selector: "label" }) as HTMLLabelElement;
++		expect(label.control).toBeNull();
++	});
++
++	it("leaves the Select named by its own ariaLabel and lists the sprints", async () => {
++		render(<SprintHarness sprints={SPRINTS} />);
++		const select = screen.getByRole("combobox", { name: "Select sprint" });
++		expect(select).toBeTruthy();
++		fireEvent.click(select);
++		expect(await screen.findByRole("option", { name: "No sprint" })).toBeTruthy();
++		expect(await screen.findByRole("option", { name: "Sprint 1" })).toBeTruthy();
++		expect(await screen.findByRole("option", { name: "Sprint 2" })).toBeTruthy();
++	});
++
++	it("hides the field entirely when the project has no sprints", () => {
++		render(<SprintHarness sprints={[]} />);
++		expect(screen.queryByText("Sprint", { selector: "label" })).toBeNull();
++		expect(screen.queryByRole("combobox", { name: "Select sprint" })).toBeNull();
++	});
++});
++
++describe("buildCreateIssuePayload — sprint", () => {
++	it("includes sprintId when a sprint is picked and omits it when none is", async () => {
++		const { buildCreateIssuePayload } = await import("../IssueList-helpers");
++		const base = {
++			createProjectId: "p1",
++			createTitle: "T",
++			createBody: "",
++			createPriority: "medium",
++			createStatusId: "",
++			createTypeId: "",
++			createAssigneeId: "",
++		};
++		expect(buildCreateIssuePayload({ ...base, createSprintId: "sp-1" }).sprintId).toBe("sp-1");
++		expect(buildCreateIssuePayload({ ...base, createSprintId: "" }).sprintId).toBeUndefined();
++	});
++});
 diff --git a/apps/web/src/islands/issue-list/CreateIssueModal.tsx b/apps/web/src/islands/issue-list/CreateIssueModal.tsx
-index 790e7d7..43c8797 100644
+index 790e7d7..ca3ba7d 100644
 --- a/apps/web/src/islands/issue-list/CreateIssueModal.tsx
 +++ b/apps/web/src/islands/issue-list/CreateIssueModal.tsx
 @@ -2,6 +2,7 @@ import type { Dispatch, StateUpdater } from "preact/hooks";
  import { useCallback, useRef } from "preact/hooks";
  import { PRIORITY_OPTIONS } from "../../utils/issue-utils";
  import type { TaskStatus } from "../board-utils";
-+import type { Member } from "../issue-detail-helpers";
++import type { Member, SprintOption } from "../issue-detail-helpers";
  import MarkdownEditor from "../LazyMarkdownEditor";
  import { Button } from "../ui/Button";
  import { useModalFocus } from "../ui/Dialog";
-@@ -28,6 +29,9 @@ interface CreateIssueModalProps {
+@@ -28,6 +29,12 @@ interface CreateIssueModalProps {
  	setCreateTypeId: Dispatch<StateUpdater<string>>;
  	createStatusId: string;
  	setCreateStatusId: Dispatch<StateUpdater<string>>;
 +	createAssigneeId: string;
 +	setCreateAssigneeId: Dispatch<StateUpdater<string>>;
++	createSprintId: string;
++	setCreateSprintId: Dispatch<StateUpdater<string>>;
 +	members: Member[];
++	sprints: SprintOption[];
  	createError: string | null;
  	submittingCreate: boolean;
  	submitCreate: (e: Event) => void;
-@@ -52,6 +56,9 @@ function CreateIssueModalFields({
+@@ -52,6 +59,12 @@ function CreateIssueModalFields({
  	setCreateTypeId,
  	createStatusId,
  	setCreateStatusId,
 +	createAssigneeId,
 +	setCreateAssigneeId,
++	createSprintId,
++	setCreateSprintId,
 +	members,
++	sprints,
  	projects,
  	taskTypes,
  	statuses,
-@@ -130,6 +137,22 @@ function CreateIssueModalFields({
+@@ -130,6 +143,38 @@ function CreateIssueModalFields({
  					/>
  				</div>
  			)}
@@ -1216,11 +3279,27 @@ index 790e7d7..43c8797 100644
 +					/>
 +				</div>
 +			)}
++
++			{sprints.length > 0 && (
++				<div>
++					{/* biome-ignore lint/a11y/noLabelWithoutControl: Select uses ariaLabel for accessibility */}
++					<label class={FIELD_CAPTION_CLASS}>Sprint</label>
++					<Select
++						ariaLabel="Select sprint"
++						value={createSprintId}
++						onChange={setCreateSprintId}
++						options={[
++							{ value: "", label: "No sprint" },
++							...sprints.map((s) => ({ value: s.id, label: s.name })),
++						]}
++					/>
++				</div>
++			)}
  		</div>
  	);
  }
 diff --git a/apps/web/src/islands/issue-list/IssueListLayout.tsx b/apps/web/src/islands/issue-list/IssueListLayout.tsx
-index b7735c8..42a935c 100644
+index b7735c8..b8ffad1 100644
 --- a/apps/web/src/islands/issue-list/IssueListLayout.tsx
 +++ b/apps/web/src/islands/issue-list/IssueListLayout.tsx
 @@ -141,6 +141,7 @@ function IssueListMain({
@@ -1231,13 +3310,16 @@ index b7735c8..42a935c 100644
  				statuses={data.statuses}
  				updatingId={data.updatingId}
  				updatingPriorityId={data.updatingPriorityId}
-@@ -176,6 +177,9 @@ function IssueListMain({
+@@ -176,6 +177,12 @@ function IssueListMain({
  					setCreateTypeId={createModal.setCreateTypeId}
  					createStatusId={createModal.createStatusId}
  					setCreateStatusId={createModal.setCreateStatusId}
 +					createAssigneeId={createModal.createAssigneeId}
 +					setCreateAssigneeId={createModal.setCreateAssigneeId}
++					createSprintId={createModal.createSprintId}
++					setCreateSprintId={createModal.setCreateSprintId}
 +					members={createModal.members}
++					sprints={createModal.sprints}
  					createError={createModal.createError}
  					submittingCreate={createModal.submittingCreate}
  					submitCreate={createModal.submitCreate}
@@ -1620,23 +3702,25 @@ index 45bf4f9..d735c8f 100644
 +	});
 +});
 diff --git a/apps/web/src/islands/issue-list/useCreateIssueModal.ts b/apps/web/src/islands/issue-list/useCreateIssueModal.ts
-index 904ab25..5c5d673 100644
+index 904ab25..075729d 100644
 --- a/apps/web/src/islands/issue-list/useCreateIssueModal.ts
 +++ b/apps/web/src/islands/issue-list/useCreateIssueModal.ts
 @@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
  import { ApiOfflineError, apiFetch } from "../../utils/api-client";
  import type { Issue, TaskStatus } from "../board-utils";
  import { buildCreateIssuePayload, buildOptimisticIssue } from "../IssueList-helpers";
-+import type { Member } from "../issue-detail-helpers";
++import type { Member, SprintOption } from "../issue-detail-helpers";
  import type { ProjectMeta } from "./types";
  
  interface Params {
-@@ -30,9 +31,28 @@ export function useCreateIssueModal({
+@@ -30,9 +31,57 @@ export function useCreateIssueModal({
  	const [createStatusId, setCreateStatusId] = useState("");
  	const [createProjectId, setCreateProjectId] = useState("");
  	const [createTypeId, setCreateTypeId] = useState("");
 +	const [createAssigneeId, setCreateAssigneeId] = useState("");
++	const [createSprintId, setCreateSprintId] = useState("");
 +	const [members, setMembers] = useState<Member[]>([]);
++	const [sprints, setSprints] = useState<SprintOption[]>([]);
  	const [submittingCreate, setSubmittingCreate] = useState(false);
  	const [createError, setCreateError] = useState<string | null>(null);
  
@@ -1657,26 +3741,55 @@ index 904ab25..5c5d673 100644
 +		})();
 +	}, [workspaceSlug]);
 +
++	// The selected project's sprints feed the Sprint field — same source as
++	// IssueDetail's sprint dropdown (GET /api/sprints?projectId=…). Reloads when
++	// the project changes (and clears the picked sprint, which belonged to the
++	// old project); a failed fetch leaves the field hidden, never an error.
++	useEffect(() => {
++		setCreateSprintId("");
++		if (!workspaceSlug || !createProjectId) {
++			setSprints([]);
++			return;
++		}
++		let cancelled = false;
++		(async () => {
++			try {
++				const data = await apiFetch<{ items: SprintOption[] }>(
++					`/api/sprints?projectId=${encodeURIComponent(createProjectId)}`,
++					{ workspaceSlug }
++				);
++				if (!cancelled && Array.isArray(data?.items)) setSprints(data.items);
++			} catch {
++				// non-fatal — the Sprint field simply stays hidden
++			}
++		})();
++		return () => {
++			cancelled = true;
++		};
++	}, [workspaceSlug, createProjectId]);
++
  	// Escape closes the create modal
  	useEffect(() => {
  		if (!showCreateModal) return;
-@@ -53,6 +73,7 @@ export function useCreateIssueModal({
+@@ -53,6 +102,8 @@ export function useCreateIssueModal({
  		setCreatePriority("medium");
  		setCreateStatusId("");
  		setCreateTypeId("");
 +		setCreateAssigneeId("");
++		setCreateSprintId("");
  		setCreateError(null);
  		setShowCreateModal(true);
  	}
-@@ -69,6 +90,7 @@ export function useCreateIssueModal({
+@@ -69,6 +120,8 @@ export function useCreateIssueModal({
  			createPriority,
  			createStatusId,
  			createTypeId,
 +			createAssigneeId,
++			createSprintId,
  		};
  		try {
  			const created = await apiFetch<{ id: string; number: number }>("/api/issues", {
-@@ -81,6 +103,7 @@ export function useCreateIssueModal({
+@@ -81,6 +134,7 @@ export function useCreateIssueModal({
  				projects,
  				statuses,
  				taskTypes,
@@ -1684,18 +3797,21 @@ index 904ab25..5c5d673 100644
  			});
  			setIssues((prev) => [newIssue, ...prev]);
  			setShowCreateModal(false);
-@@ -110,6 +133,9 @@ export function useCreateIssueModal({
+@@ -110,6 +164,12 @@ export function useCreateIssueModal({
  		setCreateProjectId,
  		createTypeId,
  		setCreateTypeId,
 +		createAssigneeId,
 +		setCreateAssigneeId,
++		createSprintId,
++		setCreateSprintId,
 +		members,
++		sprints,
  		submittingCreate,
  		createError,
  		openCreateModal,
 diff --git a/apps/web/src/layouts/Base.astro b/apps/web/src/layouts/Base.astro
-index 926d7c3..99dd8a0 100644
+index 926d7c3..5f6451e 100644
 --- a/apps/web/src/layouts/Base.astro
 +++ b/apps/web/src/layouts/Base.astro
 @@ -26,6 +26,7 @@ const isActive = (href: string): boolean =>
@@ -1706,6 +3822,16 @@ index 926d7c3..99dd8a0 100644
    { href: '/my-issues', label: 'My Issues', icon: 'my-issues' },
    { href: '/settings/groups', label: 'Groups', icon: 'groups', glossaryId: 'groups' },
    { href: '/settings/tokens', label: 'Connect Agent', icon: 'tokens', glossaryId: 'tokens' },
+@@ -193,6 +194,9 @@ const navItems: Array<{ href: string; label: string; icon: NavIcon; glossaryId?:
+           <a href="/help" class="theme-toggle" aria-label="Help — glossary of terms" title="Help">
+             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+           </a>
++          <a href="/settings/resources" class="theme-toggle" aria-label="Settings — Cloudflare resource limits" title="Settings">
++            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
++          </a>
+           <button class="theme-toggle" type="button" aria-label="Theme">
+             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+           </button>
 diff --git a/apps/web/src/lib/project-context.ts b/apps/web/src/lib/project-context.ts
 index 26a2de3..fb44055 100644
 --- a/apps/web/src/lib/project-context.ts
@@ -1719,6 +3845,33 @@ index 26a2de3..fb44055 100644
  }
  
  export const currentProject = signal<ProjectSummary | null>(null);
+diff --git a/apps/web/src/pages/settings/resources.astro b/apps/web/src/pages/settings/resources.astro
+new file mode 100644
+index 0000000..6693963
+--- /dev/null
++++ b/apps/web/src/pages/settings/resources.astro
+@@ -0,0 +1,21 @@
++---
++import Base from '../../layouts/Base.astro';
++import ResourceLimits from '../../islands/ResourceLimits';
++
++const workspaceSlug = import.meta.env.PUBLIC_WORKSPACE_SLUG as string | undefined;
++---
++<Base title="Resource limits — Projektor">
++  <div class="page-container">
++    <header style="margin-bottom: 1.5rem;">
++      <h1 style="margin: 0 0 .25rem; font-size: 1.5rem; font-weight: 700; color: var(--text);">
++        Resource limits
++      </h1>
++      <p style="margin: 0; font-size: .875rem; color: var(--text-muted);">
++        The Cloudflare resources this deployment uses, each with its Free-plan limit
++        and the current usage where the app can measure it. Usage the Worker cannot
++        see is labelled as such rather than guessed.
++      </p>
++    </header>
++    <ResourceLimits client:load workspaceSlug={workspaceSlug} />
++  </div>
++</Base>
 diff --git a/apps/web/src/utils/project-color.test.ts b/apps/web/src/utils/project-color.test.ts
 new file mode 100644
 index 0000000..55fbbe2

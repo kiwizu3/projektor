@@ -1,4 +1,4 @@
-# bundle/ — locally built Projektor bundle (v0.11.4-custom.1)
+# bundle/ — locally built Projektor bundle (v0.11.4-custom.2)
 
 This directory holds a Projektor build made **from source** on a local machine,
 instead of the upstream release artifact. It exists because the deployed app
@@ -8,6 +8,16 @@ carries local changes that are not in any upstream release:
 - Project tabs scoped to the current project (`?project=` / `?projectId=`)
 - Sidebar "All Projects" (`/issues`, unfiltered)
 - Project colours (nullable `color` column + picker + tinted badges/refs)
+- Delete button on the issue detail page (next to Share; confirm, then back to
+  the project's issues) — the backend `DELETE /api/issues/:id` already existed
+- Sprint assignment on issues (detail-page Sprint selector + New issue form
+  field; `sprintId` on create/update, validated against the issue's project)
+- Project colour picker moved into a project settings modal (Settings button
+  in the project header; the only place to set a colour)
+- Sidebar Settings button → `/settings/resources`: live Cloudflare resource
+  limits (D1, KV, R2, Workers, Durable Objects, Access) with Free-plan limits
+  as of December 2026 and measured usage where the Worker can see it, via the
+  new read-only `GET /api/admin/resource-limits` (admin-only)
 
 ## How it was produced
 
@@ -19,16 +29,20 @@ the record — re-apply it to a clean v0.11.4 checkout to reproduce).
 Build (from the source repo root):
 
 ```bash
-PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.1
+PUBLIC_WORKSPACE_SLUG=projektor bash scripts/build-release.sh v0.11.4-custom.2
 ```
 
 That runs `pnpm --filter @projektor/web build` and the API dry-run bundle, and
 stages `worker.js`, `web/`, `migrations/` under `dist/release-stage/`. Those
 three were copied here verbatim.
 
-- Web tests at build time: 89 files, 1074 tests, all passed.
-- API tests at build time: all passed (see the deploy commit message).
-- Type-check (`pnpm turbo type-check`) and lint (`pnpm lint`) green.
+- Web tests at build time: 90 files, 1090 tests, all passed (two consecutive
+  clean runs; one earlier full run had a single unreproduced failure).
+- API tests at build time: 133 files, 2399 tests, all passed.
+- Type-check (`pnpm turbo type-check`) and lint (`pnpm lint`) green. Note:
+  `astro check` OOMs when a stale `apps/web/dist/` is present (it type-checks
+  the built output too) — the check was run with `dist/` removed, as on a
+  fresh checkout.
 
 ## What cf-build.sh does with this
 

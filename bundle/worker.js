@@ -3771,11 +3771,11 @@ var getPathNoStrict = /* @__PURE__ */ __name((request) => {
   const result = getPath(request);
   return result.length > 1 && result.at(-1) === "/" ? result.slice(0, -1) : result;
 }, "getPathNoStrict");
-var mergePath = /* @__PURE__ */ __name((base19, sub, ...rest2) => {
+var mergePath = /* @__PURE__ */ __name((base20, sub, ...rest2) => {
   if (rest2.length) {
     sub = mergePath(sub, ...rest2);
   }
-  return `${base19?.[0] === "/" ? "" : "/"}${base19}${sub === "/" ? "" : `${base19?.at(-1) === "/" ? "" : "/"}${sub?.[0] === "/" ? sub.slice(1) : sub}`}`;
+  return `${base20?.[0] === "/" ? "" : "/"}${base20}${sub === "/" ? "" : `${base20?.at(-1) === "/" ? "" : "/"}${sub?.[0] === "/" ? sub.slice(1) : sub}`}`;
 }, "mergePath");
 var checkOptionalParameter = /* @__PURE__ */ __name((path) => {
   if (path.charCodeAt(path.length - 1) !== 63 || !path.includes(":")) {
@@ -5915,8 +5915,8 @@ function flattenWithPaths(error4) {
       continue;
     }
     const root = String(issue2.path[0]);
-    const base19 = root === "completionReport" ? issue2.path.map(String).join(".") : root;
-    const targets = issue2.keys?.length && root === "completionReport" ? issue2.keys.map((k) => ({ key: `${base19}.${k}`, message: `Unrecognized key: "${k}"` })) : [{ key: base19, message: issue2.message }];
+    const base20 = root === "completionReport" ? issue2.path.map(String).join(".") : root;
+    const targets = issue2.keys?.length && root === "completionReport" ? issue2.keys.map((k) => ({ key: `${base20}.${k}`, message: `Unrecognized key: "${k}"` })) : [{ key: base20, message: issue2.message }];
     for (const { key, message } of targets) {
       out.fieldErrors[key] = [...out.fieldErrors[key] ?? [], message];
     }
@@ -35246,12 +35246,12 @@ async function resolveAgentSessionId(ctx, provided, opts = {}) {
     });
   }
   const orm = drizzle2(ctx.db, { schema: schema_exports });
-  const base19 = [
+  const base20 = [
     eq(schema_exports.agentSessions.workspaceId, ctx.workspaceId),
     eq(schema_exports.agentSessions.credentialId, credentialId),
     eq(schema_exports.agentSessions.status, "active")
   ];
-  const find = /* @__PURE__ */ __name((extra) => orm.select({ id: schema_exports.agentSessions.id, name: schema_exports.agentSessions.name }).from(schema_exports.agentSessions).where(and(...base19, ...extra)).orderBy(desc(schema_exports.agentSessions.lastHeartbeatAt)).limit(opts.nameSessions ? MAX_NAMED_SESSIONS + 1 : 2), "find");
+  const find = /* @__PURE__ */ __name((extra) => orm.select({ id: schema_exports.agentSessions.id, name: schema_exports.agentSessions.name }).from(schema_exports.agentSessions).where(and(...base20, ...extra)).orderBy(desc(schema_exports.agentSessions.lastHeartbeatAt)).limit(opts.nameSessions ? MAX_NAMED_SESSIONS + 1 : 2), "find");
   const cutoff = Math.floor(Date.now() / 1e3) - SESSION_TTL_SECONDS;
   let rows = await find([gt(schema_exports.agentSessions.lastHeartbeatAt, cutoff)]);
   if (rows.length === 0 && opts.includeStale) rows = await find([]);
@@ -35500,12 +35500,12 @@ function slugify3(name) {
 }
 __name(slugify3, "slugify");
 async function generateUniqueSlug(orm, workspaceId, name) {
-  const base19 = slugify3(name);
-  let candidate = base19;
+  const base20 = slugify3(name);
+  let candidate = base20;
   for (let n = 2; ; n++) {
     const existing = await orm.select({ id: schema_exports.projects.id }).from(schema_exports.projects).where(and(eq(schema_exports.projects.workspaceId, workspaceId), eq(schema_exports.projects.slug, candidate))).get();
     if (!existing) return candidate;
-    candidate = `${base19}-${n}`;
+    candidate = `${base20}-${n}`;
   }
 }
 __name(generateUniqueSlug, "generateUniqueSlug");
@@ -41303,11 +41303,11 @@ function renameKeys(body2, aliases) {
   return out;
 }
 __name(renameKeys, "renameKeys");
-function operationsRouter(base19, ops) {
+function operationsRouter(base20, ops) {
   const router11 = new Hono2();
   for (const op of ops) {
-    if (!op.path.startsWith(base19)) throw new Error(`${op.id}: ${op.path} is outside ${base19}`);
-    router11.on(op.method, op.path.slice(base19.length) || "/", async (c) => {
+    if (!op.path.startsWith(base20)) throw new Error(`${op.id}: ${op.path} is outside ${base20}`);
+    router11.on(op.method, op.path.slice(base20.length) || "/", async (c) => {
       try {
         const ctx = op.workspace === false ? {
           db: c.env.DB,
@@ -41434,6 +41434,7 @@ var CreateIssueSchema = external_exports.object({
   statusId: TaxonomyIdSchema.nullable().optional(),
   priority: PriorityEnum.optional(),
   assigneeId: external_exports.string().uuid().optional(),
+  sprintId: external_exports.string().uuid().optional(),
   type: external_exports.string().min(1).optional(),
   labels: external_exports.array(external_exports.string().max(50)).max(20).optional(),
   parentId: external_exports.string().nullable().optional(),
@@ -41461,6 +41462,7 @@ var UpdateIssueSchema = external_exports.object({
   statusId: TaxonomyIdSchema.nullable().optional(),
   priority: PriorityEnum.optional(),
   assigneeId: external_exports.string().uuid().nullable().optional(),
+  sprintId: external_exports.string().uuid().nullable().optional(),
   labels: external_exports.array(external_exports.string().max(50)).max(20).optional(),
   parentId: external_exports.string().nullable().optional(),
   typeId: TaxonomyIdSchema.nullable().optional(),
@@ -42198,6 +42200,16 @@ function toD1Statement4(ctx, query) {
   return ctx.db.prepare(query.sql).bind(...query.params);
 }
 __name(toD1Statement4, "toD1Statement");
+async function validateSprintForProject(ctx, sprintId, projectId) {
+  const sprint = await drizzle2(ctx.db, { schema: schema_exports }).select({ projectId: schema_exports.sprints.projectId }).from(schema_exports.sprints).where(and(eq(schema_exports.sprints.id, sprintId), eq(schema_exports.sprints.workspaceId, ctx.workspaceId))).get();
+  if (!sprint || sprint.projectId !== projectId) {
+    throw new ValidationError({
+      formErrors: [],
+      fieldErrors: { sprintId: ["Sprint not found in this project"] }
+    });
+  }
+}
+__name(validateSprintForProject, "validateSprintForProject");
 async function validateParent(ctx, parentId, issueId2) {
   if (issueId2 && parentId === issueId2) {
     throw new ValidationError({
@@ -42762,11 +42774,11 @@ async function getIssuesBatch(ctx, raw2) {
     rowsById = new Map(
       rows.map((r) => {
         const { body: body2, ...withoutBody } = r;
-        const base19 = includeBody ? { ...withoutBody, body: body2 } : withoutBody;
+        const base20 = includeBody ? { ...withoutBody, body: body2 } : withoutBody;
         return [
           r.id,
           {
-            ...base19,
+            ...base20,
             customFields: customFieldsByIssue[r.id] ?? [],
             url: buildIssueUrl(r)
           }
@@ -42814,11 +42826,11 @@ function buildInsertIssueStatement(ctx, params) {
   return ctx.db.prepare(
     `INSERT INTO issues
 			   (id, workspace_id, project_id, number, title, body, status, status_id,
-			    status_category, priority, assignee_id, labels, parent_id, type_id,
+			    status_category, priority, assignee_id, sprint_id, labels, parent_id, type_id,
 			    created_by_id, author_kind, created_at, updated_at, dor_ready, dor_missing, ready_at)
 			 VALUES
 			   (?, ?, ?, (SELECT COALESCE(MAX(number), 0) + 1 FROM issues WHERE project_id = ?),
-			    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 RETURNING number`
   ).bind(
     params.id,
@@ -42832,6 +42844,7 @@ function buildInsertIssueStatement(ctx, params) {
     params.resolvedStatusCategory ?? "",
     params.priority ?? "none",
     params.assigneeId ?? null,
+    params.sprintId ?? null,
     JSON.stringify(params.labels ?? []),
     params.parentId ?? null,
     params.resolvedTypeId,
@@ -42976,6 +42989,9 @@ async function prepareCreateIssue(ctx, raw2, checkedProjectId, roles) {
   if (assigneeId) {
     await requireWorkspaceMember(ctx, assigneeId);
   }
+  if (data.sprintId) {
+    await validateSprintForProject(ctx, data.sprintId, projectId);
+  }
   const {
     resolvedTypeId,
     resolvedStatusId,
@@ -43059,6 +43075,7 @@ async function prepareCreateIssue(ctx, raw2, checkedProjectId, roles) {
       resolvedStatusCategory,
       priority,
       assigneeId: assigneeId ?? null,
+      sprintId: data.sprintId ?? null,
       labels: labels ?? [],
       parentId: parentId ?? null,
       resolvedTypeId,
@@ -43168,6 +43185,7 @@ function buildSimpleFields(data) {
   }
   if (data.priority !== void 0) setValues.priority = data.priority;
   if ("assigneeId" in data) setValues.assigneeId = data.assigneeId ?? null;
+  if ("sprintId" in data) setValues.sprintId = data.sprintId ?? null;
   if (data.labels !== void 0) setValues.labels = data.labels;
   if ("parentId" in data) setValues.parentId = data.parentId ?? null;
   return setValues;
@@ -43474,6 +43492,7 @@ function buildUpdateDiffRefs(data) {
   const diff = {};
   if ("statusId" in data) diff.statusId = data.statusId ?? null;
   if ("assigneeId" in data) diff.assigneeId = data.assigneeId ?? null;
+  if ("sprintId" in data) diff.sprintId = data.sprintId ?? null;
   if ("parentId" in data) diff.parentId = data.parentId ?? null;
   if ("typeId" in data) diff.typeId = data.typeId ?? null;
   if (data.customFields !== void 0) diff.customFields = data.customFields;
@@ -43627,6 +43646,9 @@ async function updateIssue(ctx, rawId, raw2) {
     if (!canWriteProject(projRole)) throw new ForbiddenError("Insufficient permissions");
   }
   settledValue(assigneeCheck);
+  if ("sprintId" in data && data.sprintId) {
+    await validateSprintForProject(ctx, data.sprintId, existing.projectId);
+  }
   const editingBody = appendBody !== void 0 || bodyEdits !== void 0;
   if (editingBody) data = { ...data, body: applyBodyEdits(existing.body, bodyEdits, appendBody) };
   const {
@@ -44086,23 +44108,23 @@ async function getPrioritizedIssues(ctx, raw2) {
   const { limit, includeBacklog, excludeClaimed, includeNotReady } = parsed;
   const projectId = parsed.projectId ? await resolveVisibleProjectIdParam(ctx, parsed.projectId) : parsed.projectId;
   await healDefinitionOfReady(ctx);
-  const base19 = { limit, includeBacklog, excludeClaimed, projectId, bodyChars: parsed.bodyChars };
+  const base20 = { limit, includeBacklog, excludeClaimed, projectId, bodyChars: parsed.bodyChars };
   if (includeNotReady) {
-    const rows = await queryPrioritized(ctx, { ...base19, readyOnly: false });
+    const rows = await queryPrioritized(ctx, { ...base20, readyOnly: false });
     if (rows.length === 0) return { issues: [] };
-    return { issues: rows.map((r) => toPrioritizedIssue(r, base19.bodyChars)), droppedNotReady: 0 };
+    return { issues: rows.map((r) => toPrioritizedIssue(r, base20.bodyChars)), droppedNotReady: 0 };
   }
-  const ready = await queryPrioritized(ctx, { ...base19, readyOnly: true });
+  const ready = await queryPrioritized(ctx, { ...base20, readyOnly: true });
   if (ready.length > 0) {
     return {
-      issues: ready.map((r) => toPrioritizedIssue(r, base19.bodyChars)),
+      issues: ready.map((r) => toPrioritizedIssue(r, base20.bodyChars)),
       droppedNotReady: ready[0].not_ready_count
     };
   }
-  const all = await queryPrioritized(ctx, { ...base19, readyOnly: false });
+  const all = await queryPrioritized(ctx, { ...base20, readyOnly: false });
   if (all.length === 0) return { issues: [] };
   return {
-    issues: all.map((r) => toPrioritizedIssue(r, base19.bodyChars)),
+    issues: all.map((r) => toPrioritizedIssue(r, base20.bodyChars)),
     droppedNotReady: all[0].not_ready_count,
     degraded: true
   };
@@ -47628,9 +47650,9 @@ function headingForFragment(markdown, fragment) {
     index2++;
     const text2 = m[1].replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`~]/g, "").trim();
     const slug = text2.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    const base19 = slug || `section-${index2}`;
-    let candidate = base19;
-    for (let n = 1; used.has(candidate); n++) candidate = `${base19}-${n}`;
+    const base20 = slug || `section-${index2}`;
+    let candidate = base20;
+    for (let n = 1; used.has(candidate); n++) candidate = `${base20}-${n}`;
     used.add(candidate);
     if (candidate === id3) return truncate(text2, 200);
   }
@@ -47831,7 +47853,7 @@ __name(readCapped, "readCapped");
 var META_TAG = /<meta\b[^>]*>/gi;
 var ATTR = /([a-zA-Z_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g;
 var TITLE_TAG = /<title\b[^>]*>([\s\S]*?)<\/title>/i;
-function parseHtmlMetadata(html, base19) {
+function parseHtmlMetadata(html, base20) {
   const meta3 = /* @__PURE__ */ new Map();
   for (const tag of html.match(META_TAG) ?? []) {
     const attrs = /* @__PURE__ */ new Map();
@@ -47854,14 +47876,14 @@ function parseHtmlMetadata(html, base19) {
   return {
     title: truncate(pick2("og:title", "twitter:title") ?? titleTag, 300),
     description: truncate(pick2("og:description", "twitter:description", "description"), 500),
-    image: image ? safeImageUrl(image, base19) : null,
-    siteName: truncate(pick2("og:site_name", "application-name") ?? base19.hostname, 100)
+    image: image ? safeImageUrl(image, base20) : null,
+    siteName: truncate(pick2("og:site_name", "application-name") ?? base20.hostname, 100)
   };
 }
 __name(parseHtmlMetadata, "parseHtmlMetadata");
-function safeImageUrl(raw2, base19) {
+function safeImageUrl(raw2, base20) {
   try {
-    const url2 = new URL(raw2, base19);
+    const url2 = new URL(raw2, base20);
     if (url2.protocol !== "https:" && url2.protocol !== "http:") return null;
     return url2.href.length <= 2048 ? url2.href : null;
   } catch {
@@ -48507,6 +48529,207 @@ var projectOperations = [
   })
 ];
 
+// src/operations/resource-limits.ts
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
+init_performance2();
+
+// src/schemas/resource-limits.ts
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
+init_performance2();
+var GetResourceLimitsSchema = external_exports.object({});
+
+// src/services/resource-limits.ts
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
+init_performance2();
+var LIMITS_AS_OF = "2026-12-02";
+var LIMITS_SOURCES = {
+  workers: "https://developers.cloudflare.com/workers/platform/pricing/",
+  d1: "https://developers.cloudflare.com/d1/platform/pricing/",
+  kv: "https://developers.cloudflare.com/kv/platform/pricing/",
+  r2: "https://developers.cloudflare.com/r2/pricing/",
+  "durable-objects": "https://developers.cloudflare.com/durable-objects/platform/pricing/",
+  access: "https://www.cloudflare.com/en-ca/products/access/"
+};
+var FTS_SHADOW_SUFFIXES = [
+  "_fts_content",
+  "_fts_data",
+  "_fts_docsize",
+  "_fts_idx",
+  "_fts_config"
+];
+function isReportableTable(name) {
+  if (!/^[a-z][a-z0-9_]*$/.test(name)) return false;
+  if (name.startsWith("sqlite_") || name.startsWith("_")) return false;
+  return !FTS_SHADOW_SUFFIXES.some((suffix) => name.endsWith(suffix));
+}
+__name(isReportableTable, "isReportableTable");
+async function d1Usage(ctx) {
+  const { results } = await ctx.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all();
+  const tables = (results ?? []).map((r) => r.name).filter(isReportableTable);
+  const rows = [];
+  for (let at = 0; at < tables.length; at += 5) {
+    const chunk2 = tables.slice(at, at + 5);
+    const counted = (await ctx.db.prepare(
+      chunk2.map((t) => `SELECT '${t}' AS name, COUNT(*) AS rows FROM "${t}"`).join(" UNION ALL ")
+    ).all()).results ?? [];
+    for (const c of counted) rows.push({ name: c.name, rows: Number(c.rows) });
+  }
+  let sizeBytes = null;
+  try {
+    const pageCount = await ctx.db.prepare("PRAGMA page_count").first();
+    const pageSize = await ctx.db.prepare("PRAGMA page_size").first();
+    if (pageCount && typeof pageCount.page_count === "number" && pageSize && typeof pageSize.page_size === "number") {
+      sizeBytes = pageCount.page_count * pageSize.page_size;
+    }
+  } catch {
+    sizeBytes = null;
+  }
+  return { tables: rows, totalRows: rows.reduce((sum, t) => sum + t.rows, 0), sizeBytes };
+}
+__name(d1Usage, "d1Usage");
+async function kvUsage(ctx) {
+  if (!ctx.kv) return null;
+  const page2 = await ctx.kv.list({ limit: 1e3 });
+  return { keys: page2.keys.length, truncated: !page2.list_complete };
+}
+__name(kvUsage, "kvUsage");
+async function r2Usage(ctx) {
+  if (!ctx.r2) return null;
+  const page2 = await ctx.r2.list({ limit: 1e3 });
+  return {
+    objects: page2.objects.length,
+    totalBytes: page2.objects.reduce((sum, o) => sum + (o.size ?? 0), 0),
+    truncated: page2.truncated
+  };
+}
+__name(r2Usage, "r2Usage");
+async function getResourceLimits(ctx) {
+  const [d1, kv, r2] = await Promise.all([d1Usage(ctx), kvUsage(ctx), r2Usage(ctx)]);
+  return {
+    generatedAt: Math.floor(Date.now() / 1e3),
+    limitsAsOf: LIMITS_AS_OF,
+    limitsSources: LIMITS_SOURCES,
+    resources: [
+      {
+        id: "workers",
+        name: "Workers \u2014 projektor",
+        binding: null,
+        usage: null,
+        usageNote: "Request and CPU usage are not visible from inside the Worker \u2014 Cloudflare reports them in the dashboard, not to the Worker.",
+        limits: [
+          { label: "Requests", value: "100,000 / day" },
+          { label: "CPU time", value: "10 ms per invocation" },
+          { label: "Burst rate", value: "1,000 requests / min" },
+          { label: "Memory", value: "128 MB" }
+        ]
+      },
+      {
+        id: "d1",
+        name: "D1 \u2014 projektor",
+        binding: "DB",
+        usage: d1,
+        usageNote: null,
+        limits: [
+          { label: "Rows read", value: "5,000,000 / day" },
+          { label: "Rows written", value: "100,000 / day" },
+          { label: "Storage", value: "5 GB total (account)" },
+          { label: "Database size", value: "500 MB" },
+          { label: "Databases", value: "10 per account" },
+          { label: "Queries per Worker invocation", value: "50" }
+        ]
+      },
+      {
+        id: "kv",
+        name: "Workers KV \u2014 projektor",
+        binding: "KV",
+        usage: kv,
+        usageNote: null,
+        limits: [
+          { label: "Keys read", value: "100,000 / day" },
+          { label: "Keys written", value: "1,000 / day" },
+          { label: "Keys deleted", value: "1,000 / day" },
+          { label: "List requests", value: "1,000 / day" },
+          { label: "Stored data", value: "1 GB" },
+          { label: "Namespaces", value: "1,000 per account" },
+          { label: "Max value size", value: "25 MiB" }
+        ]
+      },
+      {
+        id: "kv-oauth",
+        name: "Workers KV \u2014 projektor-oauth",
+        binding: "OAUTH_KV",
+        usage: null,
+        usageNote: "Usage is not visible from inside the Worker \u2014 this namespace holds OAuth grants and tokens and is not bound to it.",
+        limits: [
+          { label: "Keys read", value: "100,000 / day" },
+          { label: "Keys written", value: "1,000 / day" },
+          { label: "Keys deleted", value: "1,000 / day" },
+          { label: "List requests", value: "1,000 / day" },
+          { label: "Stored data", value: "1 GB" }
+        ]
+      },
+      {
+        id: "r2",
+        name: "R2 \u2014 projektor-files",
+        binding: "R2",
+        usage: r2,
+        usageNote: null,
+        limits: [
+          { label: "Storage", value: "10 GB-month / month" },
+          { label: "Class A operations", value: "1,000,000 / month" },
+          { label: "Class B operations", value: "10,000,000 / month" },
+          { label: "Egress", value: "Free" }
+        ]
+      },
+      {
+        id: "durable-objects",
+        name: "Durable Objects \u2014 RATE_LIMITER",
+        binding: "RATE_LIMITER",
+        usage: null,
+        usageNote: "Request and duration usage are not visible from inside the Worker \u2014 Cloudflare reports them in the dashboard, not to the Worker.",
+        limits: [
+          { label: "Requests", value: "100,000 / day" },
+          { label: "Duration", value: "13,000 GB-s / day" },
+          { label: "SQLite rows read", value: "5,000,000 / day" },
+          { label: "SQLite rows written", value: "100,000 / day" },
+          { label: "SQL stored data", value: "5 GB total" }
+        ]
+      },
+      {
+        id: "access",
+        name: "Cloudflare Access \u2014 projektor",
+        binding: null,
+        usage: null,
+        usageNote: "Seat usage is not visible from inside the Worker \u2014 Cloudflare reports it in the Zero Trust dashboard, not to the Worker.",
+        limits: [{ label: "Users", value: "50" }]
+      }
+    ]
+  };
+}
+__name(getResourceLimits, "getResourceLimits");
+
+// src/operations/resource-limits.ts
+var base14 = {
+  domain: "resource-limits",
+  keywords: ["cloudflare", "limits", "usage", "quota", "free plan", "d1", "kv", "r2"]
+};
+var resourceLimitsOperations = [
+  defineOperation({
+    ...base14,
+    id: "get_resource_limits",
+    method: "GET",
+    path: "/api/admin/resource-limits",
+    tier: "read",
+    minRole: "admin",
+    summary: "Current usage and Free-plan limits for the Cloudflare resources this deployment uses (Workers, D1, KV, R2, Durable Objects, Access)",
+    input: GetResourceLimitsSchema,
+    run: /* @__PURE__ */ __name((ctx) => getResourceLimits(ctx), "run")
+  })
+];
+
 // src/operations/sprints.ts
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
@@ -48701,14 +48924,14 @@ async function moveIssuesToSprint(ctx, raw2) {
 __name(moveIssuesToSprint, "moveIssuesToSprint");
 
 // src/operations/sprints.ts
-var base14 = {
+var base15 = {
   domain: "sprints",
   keywords: ["iteration", "cycle", "milestone", "timebox", "plan", "schedule"]
 };
 var SprintId = external_exports.object({ id: external_exports.string().min(1).meta({ description: "Sprint UUID" }) });
 var sprintOperations = [
   defineOperation({
-    ...base14,
+    ...base15,
     id: "list_sprints",
     method: "GET",
     path: "/api/sprints",
@@ -48718,7 +48941,7 @@ var sprintOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => listSprints(ctx, input), "run")
   }),
   defineOperation({
-    ...base14,
+    ...base15,
     id: "get_sprint",
     method: "GET",
     path: "/api/sprints/:id",
@@ -48728,7 +48951,7 @@ var sprintOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3 }) => getSprint(ctx, id3), "run")
   }),
   defineOperation({
-    ...base14,
+    ...base15,
     id: "create_sprint",
     method: "POST",
     path: "/api/sprints",
@@ -48739,7 +48962,7 @@ var sprintOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => createSprint(ctx, input), "run")
   }),
   defineOperation({
-    ...base14,
+    ...base15,
     id: "update_sprint",
     method: "PATCH",
     path: "/api/sprints/:id",
@@ -48749,7 +48972,7 @@ var sprintOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3, ...fields }) => updateSprint(ctx, id3, fields), "run")
   }),
   defineOperation({
-    ...base14,
+    ...base15,
     id: "complete_sprint",
     method: "POST",
     path: "/api/sprints/:id/complete",
@@ -48760,7 +48983,7 @@ var sprintOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3 }) => completeSprint(ctx, id3), "run")
   }),
   defineOperation({
-    ...base14,
+    ...base15,
     id: "delete_sprint",
     method: "DELETE",
     path: "/api/sprints/:id",
@@ -48770,7 +48993,7 @@ var sprintOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3 }) => deleteSprint(ctx, id3), "run")
   }),
   defineOperation({
-    ...base14,
+    ...base15,
     id: "move_issues_to_sprint",
     method: "POST",
     path: "/api/sprints/:sprintId/move-issues",
@@ -48787,10 +49010,10 @@ init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
 init_performance2();
 var id = external_exports.string().min(1).meta({ description: "Task status id" });
-var base15 = { domain: "task-statuses", keywords: ["status", "workflow", "column", "state"] };
+var base16 = { domain: "task-statuses", keywords: ["status", "workflow", "column", "state"] };
 var taskStatusOperations = [
   defineOperation({
-    ...base15,
+    ...base16,
     id: "list_task_statuses",
     method: "GET",
     path: "/api/task-statuses",
@@ -48800,7 +49023,7 @@ var taskStatusOperations = [
     run: /* @__PURE__ */ __name((ctx) => listTaskStatuses(ctx), "run")
   }),
   defineOperation({
-    ...base15,
+    ...base16,
     id: "create_task_status",
     method: "POST",
     path: "/api/task-statuses",
@@ -48812,7 +49035,7 @@ var taskStatusOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => createTaskStatus(ctx, input), "run")
   }),
   defineOperation({
-    ...base15,
+    ...base16,
     id: "update_task_status",
     method: "PATCH",
     path: "/api/task-statuses/:id",
@@ -48823,7 +49046,7 @@ var taskStatusOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3, ...fields }) => updateTaskStatus(ctx, id3, fields), "run")
   }),
   defineOperation({
-    ...base15,
+    ...base16,
     id: "delete_task_status",
     method: "DELETE",
     path: "/api/task-statuses/:id",
@@ -48840,10 +49063,10 @@ init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
 init_performance2();
 var id2 = external_exports.string().min(1).meta({ description: "Task type id" });
-var base16 = { domain: "task-types", keywords: ["issue type", "kind", "category"] };
+var base17 = { domain: "task-types", keywords: ["issue type", "kind", "category"] };
 var taskTypeOperations = [
   defineOperation({
-    ...base16,
+    ...base17,
     id: "list_task_types",
     method: "GET",
     path: "/api/task-types",
@@ -48853,7 +49076,7 @@ var taskTypeOperations = [
     run: /* @__PURE__ */ __name((ctx) => listTaskTypes(ctx), "run")
   }),
   defineOperation({
-    ...base16,
+    ...base17,
     id: "create_task_type",
     method: "POST",
     path: "/api/task-types",
@@ -48865,7 +49088,7 @@ var taskTypeOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => createTaskType(ctx, input), "run")
   }),
   defineOperation({
-    ...base16,
+    ...base17,
     id: "update_task_type",
     method: "PATCH",
     path: "/api/task-types/:id",
@@ -48876,7 +49099,7 @@ var taskTypeOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3, ...fields }) => updateTaskType(ctx, id3, fields), "run")
   }),
   defineOperation({
-    ...base16,
+    ...base17,
     id: "delete_task_type",
     method: "DELETE",
     path: "/api/task-types/:id",
@@ -48994,7 +49217,7 @@ var toolUsageOperations = [
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
 init_performance2();
-var base17 = {
+var base18 = {
   domain: "wiki",
   keywords: ["wiki", "page", "doc", "documentation", "knowledge base", "note", "runbook"]
 };
@@ -49038,7 +49261,7 @@ var Paging = /* @__PURE__ */ __name((max2) => ({
 }), "Paging");
 var wikiOperations = [
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_wiki_pages",
     method: "GET",
     path: WIKI,
@@ -49060,7 +49283,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => listWikiPages(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "wiki_tree",
     method: "GET",
     path: `${WIKI}/tree`,
@@ -49074,7 +49297,7 @@ var wikiOperations = [
     mcpResult: /* @__PURE__ */ __name((result) => toPage(result), "mcpResult")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "search_wiki",
     method: "GET",
     path: `${WIKI}/search`,
@@ -49107,7 +49330,7 @@ var wikiOperations = [
     }, "mcpResult")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_broken_wiki_links",
     method: "GET",
     path: `${WIKI}/broken-links`,
@@ -49119,7 +49342,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => listBrokenWikiLinks(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_stale_pages",
     method: "GET",
     path: `${WIKI}/stale-pages`,
@@ -49133,7 +49356,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => listStaleWikiPages(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_wiki_templates",
     method: "GET",
     path: `${WIKI}/templates`,
@@ -49145,7 +49368,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => listWikiTemplates(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "backfill_wiki_links",
     method: "POST",
     path: `${WIKI}/backfill-links`,
@@ -49163,7 +49386,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => backfillWikiLinks(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_wiki_watches",
     method: "GET",
     path: `${WIKI}/watches`,
@@ -49173,7 +49396,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx) => listWikiWatches(ctx), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_wiki_notifications",
     method: "GET",
     path: `${WIKI}/notifications`,
@@ -49183,7 +49406,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => listWikiNotifications(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "mark_wiki_notifications_read",
     method: "POST",
     path: `${WIKI}/notifications/read`,
@@ -49197,7 +49420,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => markWikiNotificationsRead(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_wiki_trash",
     method: "GET",
     path: `${WIKI}/trash`,
@@ -49210,7 +49433,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => listWikiTrash(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "undelete_wiki_page",
     method: "POST",
     path: `${WIKI}/trash/:id/undelete`,
@@ -49221,7 +49444,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3 }) => undeleteWikiPage(ctx, id3), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "purge_wiki_trash",
     method: "POST",
     path: `${WIKI}/purge-trash`,
@@ -49231,7 +49454,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx) => purgeExpiredWikiPages(ctx), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_wiki_changes",
     method: "GET",
     path: `${WIKI}/changes`,
@@ -49270,7 +49493,7 @@ var wikiOperations = [
     }, "mcpResult")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "create_wiki_page",
     method: "POST",
     path: WIKI,
@@ -49294,7 +49517,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => createWikiPage(ctx, input), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "get_backlinks",
     method: "GET",
     path: `${PAGE}/backlinks`,
@@ -49306,7 +49529,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug }) => getWikiBacklinks(ctx, slug), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "get_wiki_revision",
     method: "GET",
     path: `${PAGE}/revisions/:revisionId`,
@@ -49316,7 +49539,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug, revisionId }) => getWikiRevision(ctx, slug, revisionId), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "get_wiki_revision_diff",
     method: "GET",
     path: `${PAGE}/revisions/:revisionId/diff`,
@@ -49330,7 +49553,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug, revisionId, against }) => getWikiRevisionDiff(ctx, slug, revisionId, { against }), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "list_wiki_revisions",
     method: "GET",
     path: `${PAGE}/revisions`,
@@ -49340,7 +49563,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug }) => listWikiRevisions(ctx, slug), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "get_wiki_page",
     method: "GET",
     path: PAGE,
@@ -49390,7 +49613,7 @@ var wikiOperations = [
     }, "mcpResult")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "update_wiki_page",
     method: "PUT",
     path: PAGE,
@@ -49422,7 +49645,7 @@ var wikiOperations = [
     ), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "patch_wiki_page",
     method: "PATCH",
     path: PAGE,
@@ -49460,7 +49683,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { id: id3, slug, ...rest2 }) => patchWikiPage(ctx, pageRef({ id: id3, slug }), rest2), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "delete_wiki_page",
     method: "DELETE",
     path: PAGE,
@@ -49475,7 +49698,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug, cascade }) => deleteWikiPage(ctx, slug, { cascade }), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "verify_wiki_page",
     method: "POST",
     path: `${PAGE}/verify`,
@@ -49486,7 +49709,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug }) => verifyWikiPage(ctx, slug), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "watch_wiki_page",
     method: "POST",
     path: `${PAGE}/watch`,
@@ -49502,7 +49725,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug, ...rest2 }) => watchWikiPage(ctx, slug, rest2), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "unwatch_wiki_page",
     method: "DELETE",
     path: `${PAGE}/watch`,
@@ -49513,7 +49736,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug }) => unwatchWikiPage(ctx, slug), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "get_wiki_draft",
     method: "GET",
     path: `${PAGE}/draft`,
@@ -49523,7 +49746,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug }) => getWikiDraft(ctx, slug), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "save_wiki_draft",
     method: "PUT",
     path: `${PAGE}/draft`,
@@ -49541,7 +49764,7 @@ var wikiOperations = [
     run: /* @__PURE__ */ __name((ctx, { slug, ...rest2 }) => saveWikiDraft(ctx, slug, rest2), "run")
   }),
   defineOperation({
-    ...base17,
+    ...base18,
     id: "discard_wiki_draft",
     method: "DELETE",
     path: `${PAGE}/draft`,
@@ -49575,7 +49798,7 @@ var workflowOperations = [
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
 init_performance2();
-var base18 = {
+var base19 = {
   domain: "workspaces",
   keywords: ["workspace", "organisation", "tenant", "member", "invite", "team", "brand"]
 };
@@ -49588,7 +49811,7 @@ function current(ctx) {
 __name(current, "current");
 var workspaceOperations = [
   defineOperation({
-    ...base18,
+    ...base19,
     id: "list_workspaces",
     method: "GET",
     path: "/api/workspaces",
@@ -49599,7 +49822,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx) => listWorkspaces(ctx.db, ctx.userId), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "create_workspace",
     method: "POST",
     path: "/api/workspaces",
@@ -49611,7 +49834,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => createWorkspace(ctx.db, ctx.userId, input), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "delete_workspace",
     method: "DELETE",
     path: "/api/workspaces/:workspaceSlug",
@@ -49621,7 +49844,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx, { workspaceSlug }) => deleteWorkspace(ctx, workspaceSlug, ctx.config?.defaultWorkspaceSlug ?? "projektor"), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "update_workspace",
     method: "PATCH",
     path: WS,
@@ -49632,7 +49855,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => updateWorkspace(ctx, input), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "list_members",
     method: "GET",
     path: WS,
@@ -49643,7 +49866,7 @@ var workspaceOperations = [
     mcpResult: /* @__PURE__ */ __name((result) => result.members, "mcpResult")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "invite_member",
     method: "POST",
     path: `${WS}/members`,
@@ -49656,7 +49879,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx, input) => inviteMember(ctx, input), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "remove_member",
     method: "DELETE",
     path: `${WS}/members/:userId`,
@@ -49668,7 +49891,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx, { userId }) => removeMember(ctx, userId), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "update_member_role",
     method: "PATCH",
     path: `${WS}/members/:userId`,
@@ -49682,7 +49905,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx, { userId, ...fields }) => updateMemberRole(ctx, userId, fields), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "get_workspace_brand",
     method: "GET",
     path: `${WS}/brand`,
@@ -49692,7 +49915,7 @@ var workspaceOperations = [
     run: /* @__PURE__ */ __name((ctx) => getWorkspaceBrand(ctx, current(ctx).slug), "run")
   }),
   defineOperation({
-    ...base18,
+    ...base19,
     id: "update_workspace_brand",
     method: "PATCH",
     path: `${WS}/brand`,
@@ -49723,6 +49946,7 @@ var ALL_OPERATIONS = [
   ...playbookOperations,
   ...projectActivityOperations,
   ...projectOperations,
+  ...resourceLimitsOperations,
   ...sprintOperations,
   ...taskStatusOperations,
   ...taskTypeOperations,
@@ -50530,6 +50754,12 @@ init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
 init_performance2();
 var projectsTools = projectOperations.map(toMcpTool);
 
+// src/mcp/resource-limits.ts
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
+init_performance2();
+var resourceLimitsTools = resourceLimitsOperations.map(toMcpTool);
+
 // src/mcp/sprints.ts
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
@@ -50632,7 +50862,13 @@ var TOOL_DOMAINS = [
     group: "Project data",
     tools: codeHeatmapTools
   },
-  { domain: "tool-usage", title: "Tool usage", group: "Project data", tools: toolUsageTools }
+  { domain: "tool-usage", title: "Tool usage", group: "Project data", tools: toolUsageTools },
+  {
+    domain: "resource-limits",
+    title: "Resource limits",
+    group: "Project data",
+    tools: resourceLimitsTools
+  }
 ];
 var TOOL_COUNT = TOOL_DOMAINS.reduce((n, d2) => n + d2.tools.length, 0);
 var TOOL_DOMAIN_SLUGS = TOOL_DOMAINS.map((d2) => d2.domain);
@@ -51057,7 +51293,7 @@ var PluginRegistry = class {
 var pluginRegistry = new PluginRegistry();
 
 // src/routes/mcp.ts
-var SERVER_VERSION = true ? "0.11.4-custom.1" : "dev";
+var SERVER_VERSION = true ? "0.11.4-custom.2" : "dev";
 var TOOLS_LIST_TTL_MS = 6e4;
 var TOOLS_LIST_CACHE_SCOPE = "private";
 function buildServerInstructions(workflowVersion) {
@@ -51300,7 +51536,8 @@ var coreMCPTools = [
   ...playbooksTools,
   ...flowMetricsTools,
   ...codeHeatmapTools,
-  ...toolUsageTools
+  ...toolUsageTools,
+  ...resourceLimitsTools
 ];
 function jsonRpcResult(id3, result) {
   return { jsonrpc: "2.0", id: id3, result };
@@ -51927,6 +52164,12 @@ router8.get("/realtime", authMiddleware, workspaceMiddleware, async (c) => {
   return stub.fetch(buildHubRequest(c));
 });
 
+// src/routes/resource-limits.ts
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
+init_performance2();
+var resourceLimitsRouter = operationsRouter("/api/admin", resourceLimitsOperations);
+
 // src/routes/share.ts
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_console();
@@ -52296,11 +52539,11 @@ async function buildZip(ctx, pages) {
       try {
         const usedNames = /* @__PURE__ */ new Set();
         for (const page2 of pages) {
-          const base19 = safeZipPathSegment(page2.slug || page2.id);
+          const base20 = safeZipPathSegment(page2.slug || page2.id);
           const name = reserveUniqueName(
             usedNames,
-            `pages/${base19}.md`,
-            (n) => `pages/${base19}-${n}.md`
+            `pages/${base20}.md`,
+            (n) => `pages/${base20}-${n}.md`
           );
           const entry = new ZipDeflate2(name);
           zip2.add(entry);
@@ -52866,6 +53109,7 @@ app.use("/api/file-claims/*", authMiddleware, workspaceMiddleware);
 app.use("/api/issue-leases/*", authMiddleware, workspaceMiddleware);
 app.use("/api/tool-usage", authMiddleware, workspaceMiddleware);
 app.use("/api/tool-usage/*", authMiddleware, workspaceMiddleware);
+app.use("/api/admin/*", authMiddleware, workspaceMiddleware);
 app.use("/api/agent-messages/*", authMiddleware, workspaceMiddleware);
 app.use("/api/feedback-sources/*", authMiddleware, workspaceMiddleware);
 app.use("/api/workflow/*", authMiddleware);
@@ -52908,6 +53152,7 @@ app.route("/api/issue-leases", issueLeasesRouter);
 app.route("/api/agent-messages", agentMessagesRouter);
 app.route("/api/workflow", workflowRouter);
 app.route("/api/playbooks", playbooksRouter);
+app.route("/api/admin", resourceLimitsRouter);
 app.route("/api", router8);
 app.get("/wiki", async (c) => {
   const assets = c.env.ASSETS;
